@@ -1,161 +1,384 @@
 # Troubleshooting
 
-이 페이지는 자주 생기는 인프라 문제의 확인 순서를 정리합니다. 증상만으로 원인을 단정하지 않고, 각 단계의 실제 출력으로 다음 조치를 결정합니다.
+반복되는 production 인프라와 관측 문제를 증상별로 정리합니다. 장애가 진행 중이면 [Incident Response Runbook](Incident-Response-Runbook)에서 영향, 담당과 승인 경계를 먼저 정합니다.
 
-## Backend initialization required
+## 빠른 구분
 
-**증상.** Terraform이 backend initialization required 오류로 중단됩니다.
+| 증상 | 첫 확인 지점 | 관련 절차 |
+| --- | --- | --- |
+| Grafana 5xx 또는 telemetry missing | 원본 Grafana rule, health와 Overview | [Production 5xx와 telemetry missing](#production-5xx와-telemetry-missing) |
+| Sentry 신규·회귀·급증 | Sentry event와 같은 시각의 BE·AI log | [Sentry 신규·회귀·급증 알림](#sentry-신규회귀급증-알림) |
+| ECS 배포 정체 또는 task 반복 종료 | PRIMARY deployment, stopped reason | [ECS deployment 정체와 task 반복 종료](#ecs-deployment-정체와-task-반복-종료) |
+| ALB target unhealthy | target health, health path와 startup log | [ALB target unhealthy](#alb-target-unhealthy) |
+| SSM 변경 미반영 | parameter version, task definition mapping | [SSM 변경이 Container에 반영되지 않음](#ssm-변경이-container에-반영되지-않음) |
+| Grafana metric 또는 log 없음 | app export, CloudWatch, Firehose와 Loki | [Grafana metric과 log 수집 공백](#grafana-metric과-log-수집-공백) |
+| Discord 장애 알림 미수신 | 원본 rule 상태와 전달 경로 | [Discord 장애 알림 미수신](#discord-장애-알림-미수신) |
+| 비정상 4xx 또는 WAF Count 증가 | ALB access log와 WAF metric | [WAF Count와 ALB access log 조사](#waf-count와-alb-access-log-조사) |
+| Push Queue 적체 또는 DLQ 발생 | Queue attribute, Consumer와 Alarm | [Push Queue 적체와 DLQ 발생](#push-queue-적체와-dlq-발생) |
+| Terraform plan 예상 밖 변경 | source, state, 변수와 provider | [Terraform plan에 예상하지 않은 변경이 있음](#terraform-plan에-예상하지-않은-변경이-있음) |
+| backend initialization 또는 OIDC 오류 | 선택한 root, profile과 GitHub Environment | [Terraform backend와 OIDC 오류](#terraform-backend와-oidc-오류) |
+| CloudFront 이미지 미반영 | object key, URL, DB 참조와 cache | [CloudFront 콘텐츠 미반영](#cloudfront-콘텐츠-미반영) |
 
-**먼저 확인.** 선택한 root와 state bucket 준비 상태를 확인합니다.
+## Production 5xx와 telemetry missing
 
-```bash
-terraform -chdir=environments/dev init -reconfigure
-```
+### 증상
 
-**정상 기준.** 선택한 root의 backend initialization이 성공하고 backend 정보를 다시 사용합니다.
+- Grafana가 BE·AI `CRITICAL` 또는 `WARNING` 5xx를 알립니다.
+- `MONITORING`이 runtime metric 부재를 알립니다.
+- public health 또는 실제 사용자 기능이 실패합니다.
 
-**다음 조치.** bootstrap 전 단계라면 `bootstrap/state-backend`를 `init -backend=false`로 확인합니다. state bucket이나 권한 문제라면 AWS profile과 backend 설정을 검토하고, 일반 dev·prod root에서 bootstrap resource를 만들지 않습니다.
+### 확인
 
-## AWS 인증 또는 OIDC 오류
+1. 원본 rule의 service, severity, condition과 평가 시각을 확인합니다.
+2. BE·AI health와 영향을 받은 사용자 경로를 분리해 확인합니다.
+3. Overview에서 같은 시간대 5xx, latency, 배포 annotation과 로그를 봅니다.
+4. Sentry event, ECS PRIMARY deployment와 ALB target health를 확인합니다.
+5. `MONITORING`이면 애플리케이션 log가 계속 들어오는지와 OTLP export 오류를 함께 봅니다.
+6. BE wrapper 오류라면 AI log, status와 ALB timeout을 같은 시각으로 비교합니다.
 
-**증상.** AWS CLI가 인증 오류를 반환하거나 GitHub Actions가 role assume에 실패합니다.
+### 조치
 
-**먼저 확인.** 로컬은 profile, CI는 workflow environment와 OIDC trust subject를 분리해 확인합니다.
+- 애플리케이션, 배포, 설정, ALB와 telemetry 경계를 먼저 좁힙니다.
+- health가 정상인 telemetry 공백이면 OTLP 설정과 metric export 경로를 확인합니다.
+- 사용자 영향이 확인되면 [Incident Response Runbook](Incident-Response-Runbook#6-완화와-승인)의 승인 절차로 최소 완화를 선택합니다.
+- 원인을 확인하지 않고 timeout을 늘리거나 같은 배포를 반복하지 않습니다.
 
-```bash
-AWS_PROFILE=landit AWS_REGION=ap-northeast-2 aws sts get-caller-identity
-aws configure list-profiles
-```
+### 복구 확인
 
-**정상 기준.** 로컬 명령은 예상한 Landit account의 identity를 반환합니다. CI는 선택한 `terraform-plan-*` 또는 `terraform-apply-*` environment와 맞는 role을 사용합니다.
+- 사용자 경로와 BE·AI health가 정상입니다.
+- ECS PRIMARY가 `COMPLETED`이고 ALB target이 `healthy`입니다.
+- alert 평가 구간 동안 5xx와 latency가 정상으로 돌아옵니다.
+- `MONITORING`이면 runtime metric과 log가 모두 다시 조회됩니다.
 
-**다음 조치.** access key나 role credential을 문서·log·issue에 붙이지 않습니다. profile 이름, GitHub Environment, role trust subject, `AWS_ROLE_ARN` 설정 존재 여부만 확인합니다.
+## Sentry 신규·회귀·급증 알림
 
-## Plan에 예상하지 않은 변경이 있음
+### 증상
 
-**증상.** plan에 요청 범위 밖 resource replacement, deletion, IAM 변경이 보입니다.
+- `#alerts-sentry-prod`에 신규·회귀 issue가 도착합니다.
+- 같은 issue가 짧은 시간에 반복돼 급증 알림이 도착합니다.
 
-**먼저 확인.** state drift, provider 변경, 변수 값, target root를 확인합니다.
+### 확인
 
-```bash
-AWS_PROFILE=landit terraform -chdir=environments/dev plan
-terraform -chdir=environments/dev show
-```
+1. 원본 Sentry event의 environment가 `prod`인지 확인합니다.
+2. exception type, stack trace, cause, endpoint와 발생 시각을 확인합니다.
+3. release 또는 배포 SHA를 실제 ECS task image와 비교합니다.
+4. 같은 시각의 BE·AI log, Grafana 5xx·latency와 ALB 상태를 확인합니다.
+5. wrapper 코드 아래에 lower-level exception과 외부 응답이 있는지 확인합니다.
 
-**정상 기준.** plan은 요청한 변경과 직접 연결된 resource만 포함합니다.
+### 조치
 
-**다음 조치.** 예상하지 않은 변경은 apply하지 않습니다. plan 전체와 관련 Terraform source를 읽어 원인을 확인하고, 원인이 확실하지 않으면 사용자에게 변경 범위를 보고합니다.
+- 단일 event인지 지속 장애인지 발생 빈도와 사용자 영향을 확인합니다.
+- 실제 예외가 애플리케이션 변경으로 재현되면 BE·AI 저장소의 hotfix와 release 절차를 따릅니다.
+- 설정이나 인프라 문제라면 정확한 parameter 또는 resource를 정하고 변경 승인을 받습니다.
+- issue 제목만 보고 model, provider 또는 bot traffic으로 분류하지 않습니다.
 
-## ECS task가 시작되지 않음
+### 복구 확인
 
-**증상.** ECS service의 desired count보다 running count가 적거나 새 deployment가 실패합니다.
+- 수정한 사용자 경로가 성공합니다.
+- 같은 release와 환경에서 신규 event가 더 생기지 않습니다.
+- Grafana와 CloudWatch의 같은 시간대 오류 신호가 정상으로 돌아옵니다.
+- 임시 ignore, sample 또는 alert 억제를 사용했다면 제거 여부를 확인합니다.
 
-**먼저 확인.** image 존재, stopped task reason, service deployment 순서로 확인합니다.
+## ECS deployment 정체와 task 반복 종료
 
-```bash
-AWS_PROFILE=landit aws ecs describe-services --cluster <cluster> --services <service>
-AWS_PROFILE=landit aws ecs list-tasks --cluster <cluster> --service-name <service> --desired-status STOPPED
-AWS_PROFILE=landit aws ecs describe-tasks --cluster <cluster> --tasks <task-arn>
-```
+### 증상
 
-**정상 기준.** service는 PRIMARY deployment가 완료 상태이고 desired count와 running count가 일치합니다.
+- PRIMARY deployment가 `IN_PROGRESS` 또는 `FAILED`에 머뭅니다.
+- desired count보다 running count가 적습니다.
+- 새 task가 시작 직후 반복 종료됩니다.
 
-**다음 조치.** `CannotPullContainerError`는 ECR image와 tag를, application start error는 CloudWatch log stream과 container configuration을, 권한 오류는 task execution role과 SSM·Secrets Manager permission을 확인합니다.
+### 확인
 
-## ALB target이 unhealthy임
+1. service의 PRIMARY rollout, desired·running·pending과 최근 event를 확인합니다.
+2. stopped task의 `stopCode`, `stoppedReason`과 container reason을 확인합니다.
+3. CloudWatch startup log에서 첫 번째 애플리케이션 오류를 찾습니다.
+4. task definition의 image, port, environment와 SSM mapping을 확인합니다.
+5. ECR에 해당 image가 있고 ALB health path와 grace period가 맞는지 확인합니다.
 
-**증상.** ECS task는 실행 중이지만 target group이 unhealthy이거나 public health endpoint가 실패합니다.
+### 조치
 
-**먼저 확인.** target health, task definition port, health check path, application startup log를 확인합니다.
+- `CannotPullContainerError`이면 ECR repository와 image tag를 맞춥니다.
+- application start error이면 첫 stack trace의 원인을 애플리케이션 저장소에서 수정합니다.
+- SSM 또는 권한 오류이면 task execution role, task role과 parameter mapping을 확인합니다.
+- 같은 실패 배포를 반복 실행하기 전에 원인을 수정합니다.
+- ECS 재배포, revision 교체와 scale 변경은 사용자 승인을 받은 뒤 실행합니다.
 
-```bash
-AWS_PROFILE=landit aws elbv2 describe-target-health --target-group-arn <target-group-arn>
-AWS_PROFILE=landit aws ecs describe-task-definition --task-definition <task-definition>
-```
+### 복구 확인
 
-**정상 기준.** target은 `healthy`이고 service의 PRIMARY deployment가 완료 상태입니다.
+- PRIMARY deployment가 `COMPLETED`입니다.
+- desired count와 running count가 일치합니다.
+- 새 task가 안정화되고 이전 deployment가 정리됩니다.
+- public health와 실제 사용자 경로가 성공합니다.
 
-**다음 조치.** API는 `/actuator/health`, AI worker는 `/health` path와 task port가 맞는지 확인합니다. application startup이 오래 걸리면 health check grace period와 실제 기동 시간을 함께 봅니다.
+## ALB target unhealthy
+
+### 증상
+
+- ECS task는 running이지만 target group이 `unhealthy`입니다.
+- public health가 5xx 또는 timeout을 반환합니다.
+
+### 확인
+
+1. target health의 reason과 description을 확인합니다.
+2. API `/actuator/health`, AI `/health`, target port와 protocol을 확인합니다.
+3. security group에서 ALB에서 task로 가는 port가 허용되는지 확인합니다.
+4. container startup 완료 시각과 health check grace period를 비교합니다.
+5. listener host rule이 올바른 target group으로 가는지 확인합니다.
+
+### 조치
+
+- path, port 또는 matcher가 코드와 다르면 Terraform plan으로 정확한 변경을 확인합니다.
+- application이 기동하지 않았다면 ECS task log의 원인을 먼저 수정합니다.
+- 기동 시간이 정상보다 길어졌다면 원인을 조사하고 실제 startup 시간 근거로 grace period를 검토합니다.
+- listener, target group과 health 설정 변경은 saved plan과 승인을 거칩니다.
+
+### 복구 확인
+
+- 모든 active target이 `healthy`입니다.
+- ECS PRIMARY deployment가 `COMPLETED`입니다.
+- BE·AI public health가 `HTTP 200`을 반환합니다.
+- 5xx와 target response time이 정상으로 돌아옵니다.
 
 ## SSM 변경이 Container에 반영되지 않음
 
-**증상.** SSM parameter를 추가하거나 값을 바꿨지만 application 동작이 바뀌지 않습니다.
+### 증상
 
-**먼저 확인.** parameter 존재, task definition `secrets`, 새 deployment 순서로 확인합니다.
+- parameter를 만들거나 값을 바꿨지만 애플리케이션 동작이 그대로입니다.
+- task definition에 필요한 환경변수 이름이 없습니다.
+
+### 확인
+
+1. `/landit/develop` 또는 `/landit/prod`의 parameter name, type과 version을 확인합니다.
+2. `docs/ssm-parameters.md` registry와 이름이 일치하는지 확인합니다.
+3. task definition의 해당 container `secrets` mapping을 확인합니다.
+4. 변경 뒤 새 task definition과 ECS deployment가 만들어졌는지 확인합니다.
+5. CORS, AI 연결, Sentry 또는 해당 기능의 실제 사용 경로를 확인합니다.
+
+### 조치
+
+- parameter만 있고 mapping이 없으면 Terraform task definition에 이름을 추가합니다.
+- 값만 바꾼 경우 새 task가 시작되도록 plan과 deployment 절차를 준비합니다.
+- develop과 production path가 뒤바뀌지 않았는지 확인합니다.
+- actual value를 출력하거나 Wiki와 issue에 붙이지 않습니다.
+- SSM 변경과 ECS 재배포는 정확한 대상과 영향 보고 뒤 승인받습니다.
+
+### 복구 확인
+
+- parameter name, type과 version이 예상과 같습니다.
+- running task definition에 같은 이름이 연결돼 있습니다.
+- PRIMARY deployment가 새 revision으로 완료됩니다.
+- 실제 endpoint 또는 smoke test에서 설정이 반영됩니다.
+
+## Grafana metric과 log 수집 공백
+
+### 증상
+
+- Dashboard나 Explore에서 BE·AI metric이 보이지 않습니다.
+- CloudWatch에는 log가 있지만 Loki에는 없습니다.
+- `MONITORING` alert가 Firing합니다.
+
+### 확인
+
+1. 올바른 environment, service와 시간 범위를 선택했는지 확인합니다.
+2. metric은 task의 OTLP endpoint·header와 애플리케이션 export log를 확인합니다.
+3. log는 CloudWatch log group, subscription filter, Firehose delivery와 Loki label 순서로 확인합니다.
+4. Firehose error와 application bucket의 `grafana-logs-failed/`를 확인합니다.
+5. 최근 ECS deployment와 SSM rotation 시각을 비교합니다.
+
+### 조치
+
+- OTLP 설정이 빠졌다면 SSM mapping과 새 deployment를 준비합니다.
+- CloudWatch에만 log가 있으면 subscription, Firehose와 Logs credential 경계를 확인합니다.
+- metric은 없지만 health와 log가 정상이면 서비스 장애로 단정하지 않습니다.
+- token과 secret ARN 전체를 출력하지 않습니다.
+- Grafana, Secrets Manager, SSM과 ECS 변경은 승인 뒤 진행합니다.
+
+### 복구 확인
+
+- BE·AI metric series가 올바른 environment label로 조회됩니다.
+- Loki에서 API·worker log group이 조회됩니다.
+- Firehose delivery error와 새 failure backup이 없습니다.
+- `MONITORING`이 Resolved된 뒤에도 health와 log를 따로 확인합니다.
+
+## Discord 장애 알림 미수신
+
+### 증상
+
+- 원본 Grafana rule이나 Sentry alert는 발생했지만 Discord 메시지가 없습니다.
+- Grafana Firing은 왔지만 Resolved가 오지 않습니다.
+
+### 확인
+
+1. 먼저 원본 Grafana rule 또는 Sentry issue rule이 실제로 조건을 만족했는지 확인합니다.
+2. Grafana는 `alert_scope`, notification policy와 `discord-prod-incidents` contact point를 확인합니다.
+3. Sentry는 Internal Integration action, API Gateway 응답, Lambda ingress와 delivery log를 순서대로 확인합니다.
+4. relay payload의 environment가 명시적으로 `prod`인지 확인합니다.
+5. rate limit, API allowlist, Lambda async retry와 Discord 응답 오류를 확인합니다.
+
+### 조치
+
+- Grafana route matcher, contact point와 template 연결을 계약 script로 검증합니다.
+- Sentry relay는 signing secret과 webhook parameter 존재, Lambda IAM과 API Gateway policy를 값 없이 확인합니다.
+- test alert 또는 test rule이 필요하면 정확한 대상과 삭제 계획을 정하고 승인받습니다.
+- webhook URL과 signing secret을 출력하지 않습니다.
+
+### 복구 확인
+
+- Grafana test Firing과 Resolved가 올바른 채널에 도착합니다.
+- Sentry test alert가 ingress와 delivery를 오류 없이 통과합니다.
+- 임시 rule과 test alert가 정리됐습니다.
+- 임시 service account와 token을 폐기했습니다.
+
+## WAF Count와 ALB access log 조사
+
+### 증상
+
+- production 4xx가 증가하거나 특정 WAF rule Count가 증가합니다.
+- 반복 요청의 경로와 분포를 확인해야 합니다.
+
+### 확인
+
+1. WAF Web ACL이 production ALB에 연결돼 있고 rule action이 Count인지 확인합니다.
+2. Common, IP reputation과 rate rule 중 어느 metric이 증가했는지 확인합니다.
+3. sampled request와 같은 시간대 ALB access log를 비교합니다.
+4. Athena named query로 KST 시각, path, status, client IP와 user agent 분포를 봅니다.
+5. 정상 사용자, 회사·학교·통신사 공유 NAT 가능성을 확인합니다.
+
+### 조치
+
+- Count 증가는 차단 결과가 아니므로 사용자 영향과 실제 response status를 따로 확인합니다.
+- client IP, user agent나 metric label만으로 bot 또는 특정 caller라고 단정하지 않습니다.
+- query string과 사용자 정보가 포함된 결과를 공용 문서로 복사하지 않습니다.
+- `Block` 전환은 예외 범위, 오탐 영향, rollback과 별도 승인이 있어야 합니다.
+
+### 복구 확인
+
+- 4xx와 Count 증가의 원인 경로가 확인됐습니다.
+- 정상 사용자의 오탐과 공유 NAT 영향을 검토했습니다.
+- 변경했다면 expected request만 영향을 받고 정상 사용자 경로가 성공합니다.
+- WAF action, ALB association과 Terraform plan이 의도한 상태입니다.
+
+## Push Queue 적체와 DLQ 발생
+
+### 증상
+
+- main Queue의 oldest message age 또는 visible count가 증가합니다.
+- DLQ visible message가 생기거나 CloudWatch Alarm이 `ALARM`입니다.
+- Push가 지연되거나 중복 발송됩니다.
+
+### 확인
+
+1. main Queue와 DLQ의 message count, not visible, retention, visibility와 redrive를 확인합니다.
+2. Backend API Consumer가 실행 중이고 필요한 환경변수와 IAM 권한을 받았는지 확인합니다.
+3. API log에서 메시지 유형, 비민감 오류 분류와 처리 시간을 확인합니다.
+4. Scheduler state와 최근 실행 시각을 확인합니다.
+5. 처리 시간이 300초 visibility timeout을 넘는지 확인합니다.
+6. message body, Push token과 사용자 식별자는 조회하지 않습니다.
+
+### 조치
+
+- Consumer 장애를 먼저 복구하고 backlog가 자연스럽게 감소하는지 확인합니다.
+- 중복 전달과 순서 변경을 전제로 멱등 처리가 작동하는지 확인합니다.
+- Scheduler가 원치 않게 활성화됐다면 대상과 영향 확인 뒤 비활성화 변경을 승인받습니다.
+- Queue purge, DLQ redrive, 삭제와 재처리는 범위, 중복 발송과 복구 방법을 보고하고 승인받습니다.
+
+### 복구 확인
+
+- main Queue oldest age와 visible count가 감소합니다.
+- DLQ가 추가로 증가하지 않습니다.
+- Consumer log에 반복 실패가 없습니다.
+- 테스트 대상의 Push가 한 번만 발송되고 receipt check가 의도대로 처리됩니다.
+
+## Terraform plan에 예상하지 않은 변경이 있음
+
+### 증상
+
+- 요청 범위 밖 resource replacement, deletion, IAM 또는 network 변경이 보입니다.
+- 같은 코드에서 plan drift가 반복됩니다.
+
+### 확인
+
+1. 선택한 root, backend와 state key를 확인합니다.
+2. 최신 `origin/main`, 현재 branch와 로컬 diff를 확인합니다.
+3. variable, provider version과 state drift를 확인합니다.
+4. 전체 plan에서 resource 주소, action과 변경 속성을 읽습니다.
+5. live AWS 정규화가 source와 다른지 read-only API로 비교합니다.
+
+### 조치
+
+- 예상하지 않은 plan은 apply하지 않습니다.
+- source 오류, state drift, provider 정규화와 live 수동 변경 중 원인을 구분합니다.
+- `-target`으로 다른 변경을 숨기지 않습니다.
+- state 수정, import, resource 교체와 삭제는 별도 계획과 승인을 거칩니다.
+
+### 복구 확인
+
+- plan에는 요청한 resource와 연결된 action만 남습니다.
+- 삭제와 replacement의 이유를 설명할 수 있습니다.
+- apply했다면 후속 plan이 `No changes`입니다.
+- 실제 resource와 사용자 경로가 정상입니다.
+
+## Terraform backend와 OIDC 오류
+
+### 증상
+
+- `Backend initialization required`가 발생합니다.
+- AWS CLI 인증 또는 GitHub Actions role assume이 실패합니다.
+- workflow가 `Check AWS role variable`에서 중단됩니다.
+
+### 확인
+
+1. 선택한 root와 backend 설정을 확인합니다.
+2. 로컬은 `landit` profile과 STS identity를 확인합니다.
+3. GitHub Actions는 target별 `terraform-plan-*`, `terraform-apply-*` Environment를 확인합니다.
+4. `AWS_ROLE_ARN` variable과 OIDC trust subject가 environment 이름과 맞는지 확인합니다.
+5. production apply는 `main`, `confirm_environment=production`과 reviewer 승인을 확인합니다.
+
+### 조치
+
+로컬 backend를 다시 초기화합니다.
 
 ```bash
-AWS_PROFILE=landit aws ssm get-parameters-by-path \
-  --path /landit \
-  --recursive \
-  --query 'Parameters[].{Name:Name,Type:Type,Version:Version}' \
-  --output table
-AWS_PROFILE=landit aws ecs describe-task-definition --task-definition <task-definition>
+AWS_PROFILE=landit terraform -chdir=environments/dev init -reconfigure
 ```
 
-**정상 기준.** parameter 이름이 해당 container `secrets`에 있고, 변경 뒤 새 task definition revision과 ECS deployment가 생성됩니다.
+root는 작업 환경에 맞게 바꿉니다. bootstrap 전 단계만 `init -backend=false`를 사용합니다.
 
-**다음 조치.** SSM 생성만으로는 주입되지 않습니다. `modules/app-platform/main.tf`의 `secrets` mapping, Terraform plan·apply, 새 ECS deployment, 실제 endpoint 또는 smoke test를 차례로 확인합니다.
+OIDC 오류는 role ARN 존재, trust subject, repository·environment와 branch 조건을 순서대로 고칩니다. credential을 새로 만들거나 access key를 workflow에 넣지 않습니다.
 
-## CORS 또는 인증 설정이 누락됨
+### 복구 확인
 
-**증상.** browser preflight가 실패하거나 인증 API가 예상과 다른 CORS header를 반환합니다.
+- 선택한 root의 init과 validate가 성공합니다.
+- STS identity가 예상한 Landit 계정입니다.
+- plan job이 OIDC role을 assume하고 saved plan을 만듭니다.
+- apply는 target environment 승인 뒤 같은 plan artifact로만 실행됩니다.
 
-**먼저 확인.** 해당 API task definition에 CORS와 auth parameter 이름이 주입됐는지 확인합니다.
+## CloudFront 콘텐츠 미반영
 
-```bash
-AWS_PROFILE=landit aws ecs describe-task-definition --task-definition <task-definition>
-curl -i -X OPTIONS \
-  -H 'Origin: <frontend-origin>' \
-  -H 'Access-Control-Request-Method: POST' \
-  https://<api-host>/api/v1/auth/social-login
-```
+### 증상
 
-**정상 기준.** task definition에 필요한 `LANDIT_CORS_ALLOWED_ORIGINS`, auth token, OIDC audience mapping이 있고, 허용 origin의 preflight가 성공합니다.
+- 새 이미지를 올렸지만 이전 이미지가 보입니다.
+- CloudFront URL이 403·404를 반환하거나 API가 이전 URL을 응답합니다.
 
-**다음 조치.** SSM path, task definition mapping, 새 deployment, API 응답 header 순으로 확인합니다. 운영 origin은 입력 예시를 실제 값으로 문서에 고정하지 않습니다.
+### 확인
 
-## Grafana에 메트릭이 없음
+1. object가 `content/*` 아래의 새 UUID key인지 확인합니다.
+2. `Content-Type`과 immutable cache header를 확인합니다.
+3. CloudFront URL의 status와 실제 object를 확인합니다.
+4. develop·production DB의 참조 URL을 확인합니다.
+5. browser cache와 최대 TTL을 확인합니다.
+6. shared content, 사용자 콘텐츠와 Grafana failure backup을 구분합니다.
 
-**증상.** Grafana dashboard나 Explore에서 BE·AI metrics series가 보이지 않습니다.
+### 조치
 
-**먼저 확인.** ECS container의 OTLP configuration, SSM header 주입, application export log, Grafana query label을 확인합니다.
+- 같은 key를 덮어쓰지 않고 새 UUID key로 다시 게시합니다.
+- OAC와 bucket policy가 해당 `content/*` object 읽기를 허용하는지 확인합니다.
+- 새 URL 검증 뒤 DB 참조를 바꿉니다.
+- 이전 object 삭제는 모든 참조 제거, TTL 경과와 사용자 승인 뒤 별도 작업으로 진행합니다.
 
-**정상 기준.** BE는 HTTP·JVM, AI는 HTTP·process·CPython GC metrics를 환경별 label로 조회할 수 있습니다.
+### 복구 확인
 
-**다음 조치.** API와 worker가 모두 OTLP endpoint와 header를 받았는지, 새 deployment가 SSM 변경 뒤 실행됐는지, `service_name`과 환경 label·시간 범위가 dashboard 변수와 맞는지 확인합니다. token 값은 어떤 단계에서도 출력하지 않습니다.
-
-## Grafana에 로그가 없음
-
-**증상.** CloudWatch에는 로그가 있지만 Grafana Loki에서 로그가 조회되지 않습니다.
-
-**먼저 확인.** CloudWatch log group, subscription filter, Firehose delivery, Loki label을 순서대로 확인합니다.
-
-**정상 기준.** environment별 API·worker log group이 Firehose에 연결되고, Firehose delivery 성공이 발생하며, Loki에서 `project`, `environment`, `aws_log_group` label로 조회됩니다.
-
-**다음 조치.** Firehose delivery error와 `grafana-logs-failed/` backup prefix를 확인합니다. 인증 오류가 있으면 Secrets Manager secret의 존재와 Firehose IAM permission만 확인하고 API key는 조회하거나 출력하지 않습니다.
-
-## CloudFront 콘텐츠가 갱신되지 않음
-
-**증상.** 새 파일을 올렸거나 DB URL을 바꿨는데 이전 이미지가 보입니다.
-
-**먼저 확인.** object key, CloudFront URL, DB 참조 URL, browser cache를 확인합니다.
-
-**정상 기준.** 새 UUID key의 CloudFront URL이 `200`이고, API와 frontend가 새 URL을 사용합니다.
-
-**다음 조치.** 같은 key를 덮어쓰지 않습니다. 새 UUID key로 게시하고 DB reference를 바꾼 뒤 cache TTL을 고려합니다. 이전 object는 모든 참조가 사라지고 최대 cache TTL이 지난 뒤에만 삭제합니다.
-
-## 문서와 코드가 다름
-
-**증상.** Wiki의 경로, workflow 입력, 환경변수, 운영 절차가 저장소와 맞지 않습니다.
-
-**먼저 확인.** 최신 `origin/main`, Terraform module, workflow, 기준 `docs/` 파일을 읽습니다.
-
-```bash
-git fetch origin
-git log -1 --oneline origin/main
-rg -n 'shared|develop|production|plan-only|plan-and-apply' .github/workflows/terraform.yml
-```
-
-**정상 기준.** Wiki의 설명과 최신 코드·문서가 일치합니다.
-
-**다음 조치.** Wiki를 최신 source 기준으로 고칩니다. 실제 운영 상태가 필요하면 Git history가 아니라 AWS API, Terraform state, endpoint 응답으로 별도 확인합니다.
+- 새 CloudFront URL이 `HTTP 200`을 반환합니다.
+- API와 frontend가 새 URL을 사용합니다.
+- develop과 production에 이전 URL 참조가 없습니다.
+- 삭제 대상이 다른 데이터 경로와 섞이지 않았습니다.
