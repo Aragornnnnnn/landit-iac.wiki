@@ -1,71 +1,92 @@
 # Content Delivery
 
-시나리오 썸네일과 연습 예문 이미지는 환경과 무관한 공통 콘텐츠 S3 bucket에 저장하고 CloudFront로 조회합니다. 사용자 음성과 Grafana 실패 로그는 환경별 application bucket에 남습니다.
+시나리오 썸네일과 연습 예문 이미지는 환경 공통 private S3 bucket에 저장하고 CloudFront로 조회합니다. 사용자 콘텐츠와 Grafana 실패 backup은 환경별 application bucket에 남습니다.
 
 ## 책임 범위
 
-`environments/shared` root가 공통 콘텐츠 S3, CloudFront origin access control, distribution, bucket policy를 관리합니다. develop과 production root에는 같은 CDN resource를 중복 선언하지 않습니다.
+`environments/shared`가 content bucket, public access block, OAC와 CloudFront distribution을 관리합니다. object 업로드 권한, DB URL 변경과 콘텐츠 생성은 이 Terraform root가 관리하지 않습니다.
 
-콘텐츠 업로드 API는 이 저장소의 범위가 아닙니다. 운영자가 승인된 권한으로 파일을 올리고, backend와 database가 CloudFront URL을 사용하도록 반영합니다.
+2026-07-25 AWS read-only 확인에서 shared CloudFront distribution은 `Deployed`, `Enabled` 상태였습니다. 현재 상태가 필요하면 AWS API와 실제 콘텐츠 URL을 다시 확인합니다.
 
-## 저장 구조
+## 저장 경로
 
-콘텐츠 key에는 환경 이름과 원본 파일명을 넣지 않습니다. `assetId`에는 UUID를 사용합니다.
+공통 콘텐츠 key에는 환경명과 사용자 원본 파일명을 넣지 않습니다. `assetId`는 UUID를 사용합니다.
 
 ```text
 content/scenarios/{scenarioId}/thumbnail/{assetId}.{ext}
 content/scenarios/{scenarioId}/expressions/{expressionId}/practice-examples/{assetId}.{ext}
 ```
 
-사용자 음성은 환경별 application bucket의 `user-content/` 아래에 저장합니다. Firehose 실패 backup은 `grafana-logs-failed/` prefix를 사용합니다.
+다른 데이터는 환경별 application bucket에 저장합니다.
+
+```text
+user-content/{userId}/sessions/{sessionId}/messages/{messageId}/audio/{assetId}.{ext}
+grafana-logs-failed/
+```
 
 ## 조회 흐름
 
-1. 공통 콘텐츠 bucket은 public access를 차단합니다.
-2. CloudFront OAC만 `content/*` object를 읽습니다.
-3. frontend는 API가 내려준 CloudFront URL을 직접 요청합니다.
-4. backend는 콘텐츠 이미지를 S3에서 받아 프록시하지 않습니다.
+```mermaid
+flowchart LR
+    Operator["Approved operator"] --> S3["Private shared S3"]
+    S3 --> OAC["CloudFront OAC"]
+    OAC --> CF["CloudFront"]
+    CF --> Client["Web or App"]
+    DB["Environment DB URL"] --> API["Backend API"]
+    API --> Client
+```
 
-CloudFront는 GET과 HEAD만 허용하고 HTTP 요청을 HTTPS로 redirect합니다.
+S3 public access는 차단합니다. CloudFront OAC만 `content/*`를 읽습니다. Backend는 이미지를 proxy하지 않고 DB에 저장된 CloudFront URL을 응답합니다.
 
 ## Cache 정책
 
-새 콘텐츠 object에는 아래 cache policy를 사용합니다.
+새 object에는 다음 header를 사용합니다.
 
 ```text
 Cache-Control: public, max-age=31536000, immutable
 ```
 
-같은 key를 덮어쓰지 않고 UUID 기반 새 key를 사용합니다. 따라서 파일 교체에 CloudFront invalidation은 필요하지 않습니다.
+파일을 바꿀 때 같은 key를 덮어쓰지 않습니다. 새 UUID key를 사용하면 CloudFront invalidation 없이 새 URL로 전환할 수 있습니다.
 
 ## 새 파일 게시
 
-1. 새 UUID `assetId`와 지정된 콘텐츠 key를 만듭니다.
-2. 운영자 전용 권한으로 공통 콘텐츠 bucket에 파일을 업로드합니다.
-3. 올바른 `Content-Type`과 cache policy를 설정합니다.
-4. CloudFront URL이 `200`으로 조회되는지 확인합니다.
-5. 시나리오 썸네일은 `scenario.thumbnail_url`에, 연습 예문 이미지는 `practice_examples_payload[].imageUrl`에 새 URL을 반영합니다.
-6. develop과 production에서 새 URL이 노출되는지 확인합니다.
+1. 새 UUID `assetId`와 정해진 key를 만듭니다.
+2. 운영자 전용 권한으로 shared content bucket에 업로드합니다.
+3. 올바른 `Content-Type`과 immutable cache header를 설정합니다.
+4. 새 CloudFront URL이 `HTTP 200`을 반환하는지 확인합니다.
+5. develop과 production DB의 참조 URL을 필요한 범위만 갱신합니다.
+6. API와 frontend에서 새 이미지가 보이는지 확인합니다.
+
+실제 bucket 이름과 CloudFront domain은 Terraform output 또는 AWS API로 확인합니다. Wiki에 일회성 값을 고정하지 않습니다.
 
 ## 기존 파일 교체
 
-기존 URL을 바꾸려면 새 object를 먼저 게시합니다. DB 참조를 새 CloudFront URL로 바꾼 뒤, 모든 환경의 참조가 전환된 것을 확인합니다. 이전 object는 최대 cache TTL이 지난 뒤 삭제합니다.
-
-삭제는 되돌리기 어려운 작업입니다. 대상 key, DB 참조, cache 기간을 확인하고 사용자 승인을 받은 경우에만 수행합니다.
+1. 기존 참조 URL과 영향 범위를 확인합니다.
+2. 새 UUID key로 파일을 게시합니다.
+3. 새 URL의 응답과 콘텐츠를 확인합니다.
+4. DB 참조를 새 URL로 바꿉니다.
+5. develop과 production에서 이전 URL 참조가 사라졌는지 확인합니다.
+6. 최대 cache TTL이 지난 뒤 이전 object 삭제를 별도 승인받습니다.
 
 ## 삭제 조건
 
-- develop과 production의 DB가 더 이상 이전 URL을 참조하지 않습니다.
-- 배포된 application과 frontend에서 새 URL을 사용합니다.
+다음 조건을 모두 확인하기 전에는 이전 object를 삭제하지 않습니다.
+
+- develop과 production DB가 이전 URL을 참조하지 않습니다.
+- 배포된 Backend와 frontend가 새 URL을 사용합니다.
 - 이전 URL의 최대 cache TTL이 지났습니다.
-- 삭제 대상 key가 공통 콘텐츠인지, 사용자 콘텐츠나 Grafana 실패 backup이 아닌지 확인했습니다.
+- 삭제 대상이 shared content이며 사용자 콘텐츠와 Grafana 실패 backup이 아닙니다.
+- 정확한 bucket과 key, 복구 가능 여부를 확인하고 사용자 승인을 받았습니다.
+
+이 페이지는 실제 삭제 명령을 제공하지 않습니다.
 
 ## Application Bucket과의 구분
 
-| 데이터 | 저장 위치 |
-| --- | --- |
-| 시나리오 썸네일과 연습 예문 이미지 | shared content bucket의 `content/` |
-| 사용자 음성 | 환경별 application bucket의 `user-content/` |
-| Firehose 실패 backup | 환경별 application bucket의 `grafana-logs-failed/` |
+| 데이터 | 저장 위치 | CloudFront 공개 |
+| --- | --- | --- |
+| 시나리오 썸네일과 연습 예문 이미지 | shared content bucket | `content/*`만 가능 |
+| 사용자 음성 | 환경별 application bucket | 사용하지 않음 |
+| Firehose 실패 backup | 환경별 application bucket | 사용하지 않음 |
+| production ALB access log | 전용 log bucket | 사용하지 않음 |
 
-공통 콘텐츠 CloudFront는 기본 domain을 사용합니다. custom CDN domain과 TLS 정책 변경은 별도 인프라 결정으로 다룹니다.
+현재 구성은 CloudFront 기본 domain을 사용합니다. custom domain과 TLS 최소 버전 정책이 필요하면 별도 설계와 승인을 거칩니다.

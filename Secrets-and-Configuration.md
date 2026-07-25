@@ -1,73 +1,98 @@
 # Secrets and Configuration
 
-Landit runtime 값은 `/landit/develop`, `/landit/prod` 아래 AWS Systems Manager Parameter Store에서 관리합니다. Terraform은 parameter 값이 아니라 ECS task definition의 주입 경로를 관리합니다.
+Landit runtime 설정은 `/landit/develop`과 `/landit/prod` 아래의 SSM Parameter Store에서 관리합니다. Terraform은 parameter 값이 아니라 이름과 ECS 주입 경로를 관리합니다.
 
 ## 기본 원칙
 
-- secret 값은 Wiki, Terraform code, Terraform state, Git history, shell history, CI log에 남기지 않습니다.
-- `SecureString`은 secret 값에, `String`은 공개 가능한 설정값에 사용합니다.
-- SSM에 parameter를 만들었다고 ECS container에 자동 반영되지는 않습니다.
-- parameter 값만 변경해도 실행 중인 task에는 자동 반영되지 않습니다.
+- actual value와 rotation은 Terraform 밖에서 관리합니다.
+- secret은 `SecureString`, 비밀이 아닌 설정은 `String`을 사용합니다.
+- Wiki, issue, shell history, CI log와 Terraform state에 secret 값을 남기지 않습니다.
+- 값 변경 뒤에는 새 ECS task가 시작돼야 container에 반영됩니다.
+- 적용 여부는 parameter 존재, task definition mapping, deployment와 실제 사용 경로로 확인합니다.
 
 ## SSM 경로
 
-| 환경 | path |
+| 환경 | Path |
 | --- | --- |
 | develop | `/landit/develop` |
 | production | `/landit/prod` |
 
-같은 parameter 이름을 두 path에 유지합니다. application은 환경에 따라 해당 path의 값을 받습니다.
+registry의 `{environment}`에는 `develop` 또는 `prod`만 사용합니다.
 
 ## Parameter 분류
 
-| 그룹 | 예시 parameter | 타입 | 소비 서비스 |
-| --- | --- | --- |
-| DB | `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | `SecureString` | API, worker |
-| API 인증과 CORS | `LANDIT_CORS_ALLOWED_ORIGINS`, `LANDIT_AUTH_TOKEN_SECRET`, `LANDIT_AUTH_OIDC_*_AUDIENCES` | `String`, `SecureString` | API |
-| API와 AI 통신 | `LANDIT_AI_CLIENT_MODE`, `LANDIT_AI_BASE_URL` | `String` | API |
-| AI provider | `LLM_PROVIDER`, `OPENROUTER_BASE_URL`, `OPENROUTER_MODEL`, `OPENROUTER_API_KEY` | `String`, `SecureString` | worker |
-| 메시지 피드백 | `MESSAGE_FEEDBACK_MODEL`, `MESSAGE_FEEDBACK_REVIEW_ENABLED` | `String` | worker |
-| 오류 추적 | `LANDIT_BE_SENTRY_DSN`, `LANDIT_AI_SENTRY_DSN` | `SecureString` | API, worker |
-| 관측성 | `LANDIT_GRAFANA_CLOUD_OTLP_HEADERS` | `SecureString` | API, worker |
+### Backend
 
-전체 이름, 타입, 용도는 저장소의 `docs/ssm-parameters.md`를 기준으로 확인합니다. Wiki 표는 값을 포함하지 않습니다.
+| 이름 | Type | 용도 |
+| --- | --- | --- |
+| `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | `SecureString` | JDBC 연결 |
+| `LANDIT_CORS_ALLOWED_ORIGINS` | `String` | CORS origin 목록 |
+| `LANDIT_AUTH_TOKEN_SECRET` | `SecureString` | 자체 token signing |
+| `LANDIT_AUTH_TOKEN_ACCESS_EXPIRES_IN_SECONDS` | `String` | access token 만료시간 |
+| `LANDIT_AUTH_TOKEN_REFRESH_EXPIRES_IN_SECONDS` | `String` | refresh token 만료시간 |
+| `LANDIT_AUTH_OIDC_*_AUDIENCES` | `String` | provider별 OIDC audience 목록 |
+| `LANDIT_AI_CLIENT_MODE`, `LANDIT_AI_BASE_URL` | `String` | Backend에서 AI Server로 연결 |
+| `LANDIT_BE_SENTRY_DSN` | `SecureString` | Backend Sentry |
+
+### AI Server
+
+| 이름 | Type | 용도 |
+| --- | --- | --- |
+| `OPENROUTER_API_KEY` | `SecureString` | AI provider 인증 |
+| `LLM_PROVIDER`, `OPENROUTER_BASE_URL`, `OPENROUTER_MODEL` | `String` | provider와 기본 model |
+| `MESSAGE_FEEDBACK_MODEL` | `String` | 메시지 피드백 전용 model |
+| `MESSAGE_FEEDBACK_REVIEW_ENABLED` | `String` | 피드백 문구 검수 사용 여부 |
+| `LANDIT_AI_SENTRY_DSN` | `SecureString` | AI Sentry |
+
+### 공통 관측성과 relay
+
+| 이름 | Type | 용도 |
+| --- | --- | --- |
+| `LANDIT_GRAFANA_CLOUD_OTLP_HEADERS` | `SecureString` | BE·AI OTLP 인증 header |
+| `LANDIT_SENTRY_RELAY_AUTH_TOKEN` | `SecureString` | production Sentry App signing secret |
+| `LANDIT_SENTRY_DISCORD_WEBHOOK_URL` | `SecureString` | production Sentry Discord webhook |
+
+Sentry relay 두 parameter는 production에만 있습니다. 전체 이름과 최신 분류는 source 저장소의 `docs/ssm-parameters.md`를 기준으로 확인합니다.
 
 ## SSM에서 Container까지
 
 ```mermaid
 flowchart LR
-    Parameter[SSM Parameter] --> Registry[Parameter Registry 문서]
-    Registry --> TaskDefinition[Terraform task definition secrets]
-    TaskDefinition --> Plan[Terraform plan]
-    Plan --> Deployment[ECS 새 deployment]
-    Deployment --> Verification[Task definition과 실제 사용 경로 검증]
+    Value["Approved SSM value"] --> Parameter["String or SecureString"]
+    Registry["docs/ssm-parameters.md"] --> Mapping["Task definition secrets mapping"]
+    Parameter --> Mapping
+    Mapping --> Plan["Terraform plan"]
+    Plan --> Deployment["Approved apply and new deployment"]
+    Deployment --> Container["New container"]
+    Container --> Verification["Endpoint or smoke test"]
 ```
 
-API task는 DB, CORS, auth, AI client, backend Sentry 값을 주입합니다. worker task는 DB, LLM provider, 메시지 피드백, AI Sentry 값을 주입합니다. 두 task는 필요할 때 Grafana OTLP 인증 header를 `OTEL_EXPORTER_OTLP_HEADERS`로 받습니다.
+SSM parameter를 생성해도 task definition에 같은 이름을 연결하지 않으면 container에 들어가지 않습니다. 기존 값만 바꾼 경우도 실행 중인 task는 자동으로 다시 읽지 않습니다.
 
 ## 새 Parameter 추가
 
-1. develop과 production path에 같은 이름의 parameter를 만듭니다.
-2. `docs/ssm-parameters.md`에 이름, type, 용도를 기록합니다.
-3. application이 environment variable로 읽는다면 `modules/app-platform/main.tf`의 해당 container `secrets`에 mapping을 추가합니다.
-4. `terraform fmt -recursive`, `validate`, `plan`으로 task definition 변경 범위를 확인합니다.
-5. 사용자 승인 뒤 apply하여 새 task definition revision과 ECS deployment를 만듭니다.
-6. `aws ecs describe-task-definition`에서 parameter 이름이 `secrets`에 들어갔는지 확인합니다.
-7. health check, preflight, smoke test처럼 실제 사용 경로를 검증합니다.
+1. 애플리케이션이 읽는 환경변수 이름과 타입을 확정합니다.
+2. develop과 production에 필요한 parameter를 Terraform 밖에서 작성합니다.
+3. `docs/ssm-parameters.md` registry에 이름, 타입과 소비 서비스를 기록합니다.
+4. API나 worker task definition의 `secrets` mapping에 같은 이름을 추가합니다.
+5. develop과 production plan에서 task definition과 ECS service 외의 변경이 없는지 확인합니다.
+6. 사용자 승인 뒤 apply합니다.
+7. 새 task definition, PRIMARY deployment와 실제 endpoint를 확인합니다.
 
 ## 기존 값 변경
 
-기존 parameter 값만 바꾸어도 running task는 이전 값을 유지합니다. ECS secret은 container 시작 시점에 주입되므로 새 deployment가 필요합니다.
+값 변경은 secret이 포함되지 않는 승인된 경로에서 수행합니다. 변경 뒤에는 다음 순서를 확인합니다.
 
-1. value를 안전한 경로로 갱신합니다.
-2. value 대신 parameter 이름, type, version만 확인합니다.
-3. ECS service를 새 deployment로 갱신합니다.
-4. 새 task definition, service rollout, 실제 사용 경로를 확인합니다.
-5. 오류가 없을 때 이전 credential 또는 token을 폐기합니다.
+1. parameter name, type과 version이 예상대로 바뀌었습니다.
+2. task definition에 해당 parameter 이름이 연결돼 있습니다.
+3. 새 ECS task가 시작됐습니다.
+4. health, CORS preflight, AI 연결 또는 해당 기능 smoke test가 성공합니다.
+
+값을 조회해 비교하지 않습니다. version과 실제 사용 결과로 반영 여부를 확인합니다.
 
 ## 안전한 검증
 
-parameter 값 없이 이름, type, version만 확인합니다.
+값 없이 이름, 타입과 version을 조회합니다.
 
 ```bash
 AWS_PROFILE=landit AWS_REGION=ap-northeast-2 \
@@ -78,11 +103,12 @@ AWS_PROFILE=landit AWS_REGION=ap-northeast-2 \
   --output table
 ```
 
-ECS 주입 여부는 task definition의 `secrets` 이름만 확인합니다. `--with-decryption` 출력, secret value가 포함된 environment dump, token이 들어간 screenshot은 공유하지 않습니다.
+task definition에서는 환경변수 값이 아니라 `secrets[].name`과 `valueFrom`의 parameter 경로만 확인합니다. terminal이나 PR에 full task definition을 그대로 붙이지 않습니다.
 
 ## 금지 사항
 
-- Terraform variable, `tfvars`, state에 secret value를 넣지 않습니다.
-- Wiki나 issue에 token, DSN, DB URL의 credential 부분을 붙이지 않습니다.
-- parameter 생성만 하고 task definition mapping을 생략하지 않습니다.
-- value 변경 뒤 새 deployment 없이 반영됐다고 판단하지 않습니다.
+- secret 값을 Terraform variable, tfvars와 output에 넣지 않습니다.
+- `SecureString` 값을 복호화해 공용 terminal 기록에 출력하지 않습니다.
+- credential을 임시 Markdown, plan 파일과 issue에 저장하지 않습니다.
+- production 값을 develop에 복사해 테스트하지 않습니다.
+- SSM 값만 바꾸고 새 deployment와 실제 사용 경로 검증을 생략하지 않습니다.

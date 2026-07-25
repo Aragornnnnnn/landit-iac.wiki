@@ -1,108 +1,115 @@
 # Terraform Operations
 
-Terraform 변경은 작은 범위로 만들고, formatting, validate, plan, 승인, runtime 검증 순서로 진행합니다. plan 없이 apply하지 않습니다.
+이 페이지는 계획된 인프라 변경의 정상 절차를 설명합니다. 장애가 진행 중이면 먼저 [Incident Response Runbook](Incident-Response-Runbook)에서 영향과 승인 경계를 확인합니다.
 
 ## 작업 원칙
 
-1. issue number와 작업 브랜치를 확인합니다. 예외는 사용자 승인과 함께 기록합니다.
-2. `AGENTS.md`, `checklist.md`, `context-notes.md`, 변경 대상 파일을 읽습니다.
-3. `terraform fmt -recursive`와 해당 root의 `validate`, `plan`을 실행합니다.
-4. plan에서 예상한 리소스만 변경되는지 확인합니다.
-5. apply가 필요하면 변경 내용과 plan을 사용자에게 보고하고 승인받습니다.
-6. apply 뒤에는 Terraform 상태만 보지 않고 ECS service, task definition, target health 또는 실제 endpoint처럼 변경 유형에 맞는 경로를 확인합니다.
+- 변경할 root와 state를 먼저 정합니다.
+- source, state와 AWS 계정이 같은 환경을 가리키는지 확인합니다.
+- formatting, init, validate, plan 순서로 실행합니다.
+- plan 전체를 읽고 요청 범위 밖 변경이 없는지 확인합니다.
+- apply는 검토한 saved plan과 사용자 승인으로만 실행합니다.
+- apply 뒤에는 Terraform 결과와 실제 사용 경로를 모두 검증합니다.
 
-## Root별 로컬 실행
+`terraform destroy`는 정상 운영 절차에 포함하지 않습니다. 삭제가 필요하면 대상, 영향, 백업과 복구 방법을 별도로 검토합니다.
 
-### Bootstrap
+## Root 선택
 
-state bucket이나 backend 정책을 바꿀 때만 사용합니다.
+| Workflow target | Terraform root | State key | Apply environment |
+| --- | --- | --- | --- |
+| `shared` | `environments/shared` | `shared/landit-iac/terraform.tfstate` | `terraform-apply-shared` |
+| `develop` | `environments/dev` | `dev/landit-iac/terraform.tfstate` | `terraform-apply-develop` |
+| `production` | `environments/prod` | `prod/landit-iac/terraform.tfstate` | `terraform-apply-production` |
+
+`bootstrap/state-backend`는 일반 workflow target이 아닙니다. state bucket 자체를 관리하는 별도 관리자 root입니다.
+
+## 로컬 validate와 plan
+
+먼저 전체 formatting을 확인합니다.
 
 ```bash
-terraform fmt -recursive
-terraform -chdir=bootstrap/state-backend init -backend=false
-AWS_PROFILE=landit terraform -chdir=bootstrap/state-backend plan
+terraform fmt -recursive -check
 ```
 
-bootstrap apply와 state migration은 별도 사용자 승인이 필요합니다.
-
-### Shared 콘텐츠
+환경별 root를 초기화하고 validate와 plan을 실행합니다.
 
 ```bash
-terraform fmt -recursive
+AWS_PROFILE=landit terraform -chdir=environments/dev init -reconfigure
+terraform -chdir=environments/dev validate
+AWS_PROFILE=landit terraform -chdir=environments/dev plan
+
+AWS_PROFILE=landit terraform -chdir=environments/prod init -reconfigure
+terraform -chdir=environments/prod validate
+AWS_PROFILE=landit terraform -chdir=environments/prod plan
+
 AWS_PROFILE=landit terraform -chdir=environments/shared init -reconfigure
 terraform -chdir=environments/shared validate
 AWS_PROFILE=landit terraform -chdir=environments/shared plan
 ```
 
-### Develop
+plan에는 추가, 변경, 교체와 삭제가 모두 표시됩니다. task definition의 새 revision처럼 정상적인 `delete,create`도 있지만, 예상한 변경인지 resource 주소와 속성으로 확인해야 합니다.
 
-```bash
-terraform fmt -recursive
-AWS_PROFILE=landit terraform -chdir=environments/dev init -reconfigure
-terraform -chdir=environments/dev validate
-AWS_PROFILE=landit terraform -chdir=environments/dev plan
-```
+## GitHub Actions plan
 
-### Production
+`.github/workflows/terraform.yml`은 수동 `workflow_dispatch`만 지원합니다.
 
-```bash
-terraform fmt -recursive
-AWS_PROFILE=landit terraform -chdir=environments/prod init -reconfigure
-terraform -chdir=environments/prod validate
-AWS_PROFILE=landit terraform -chdir=environments/prod plan
-```
+| 입력 | 값 |
+| --- | --- |
+| `target` | `shared`, `develop`, `production` |
+| `operation` | `plan-only`, `plan-and-apply` |
+| `confirm_environment` | production apply 때 `production` |
 
-## GitHub Actions 입력
+plan job은 target별 `terraform-plan-*` environment에서 OIDC role을 사용합니다. 선택한 root에서 formatting, init, validate, saved plan을 실행하고 artifact를 1일 보관합니다.
 
-Terraform workflow는 자동 push trigger가 아니라 수동 `workflow_dispatch`만 사용합니다.
-
-| 입력 | 값 | 의미 |
-| --- | --- | --- |
-| `target` | `shared`, `develop`, `production` | 실행할 Terraform root를 선택합니다. |
-| `operation` | `plan-only`, `plan-and-apply` | plan만 실행하거나 승인 뒤 apply까지 실행합니다. |
-| `confirm_environment` | `production` 또는 빈 값 | production apply에서만 `production`을 입력합니다. |
-
-workflow는 target에 따라 root, state key, plan artifact 이름, apply environment를 정합니다. `bootstrap`은 일반 workflow target이 아닙니다.
-
-## Plan 흐름
-
-1. workflow가 target과 root, state key, apply environment를 출력합니다.
-2. `terraform fmt -recursive -check`, `init`, `validate`를 실행합니다.
-3. `terraform plan -out`으로 plan file을 만들고 내용을 출력합니다.
-4. plan artifact를 1일 보관합니다.
-5. `plan-and-apply`를 선택한 경우에만 apply job이 다음 단계로 진행합니다.
-
-plan은 그대로 apply할 artifact입니다. 새 plan을 만들거나 로컬에서 다른 plan을 apply하지 않습니다.
+`plan-only`는 apply job을 만들지 않습니다. 변경 검토만 필요할 때 기본값으로 사용합니다.
 
 ## Apply 승인 조건
 
 apply는 다음 조건을 모두 만족해야 합니다.
 
-- `operation=plan-and-apply`를 선택합니다.
-- 실행 branch가 `refs/heads/main`입니다.
-- target별 `terraform-apply-*` GitHub Environment의 required reviewer 승인을 받습니다.
-- production은 `confirm_environment=production`을 입력합니다.
-- apply job은 plan job이 만든 같은 artifact를 내려받아 사용합니다.
+1. `operation=plan-and-apply`를 선택했습니다.
+2. 실행 ref가 `refs/heads/main`입니다.
+3. target별 `terraform-apply-*` environment의 required reviewer가 승인했습니다.
+4. production은 `confirm_environment=production`을 입력했습니다.
+5. apply job이 plan job에서 만든 같은 artifact를 사용합니다.
+6. 사용자에게 추가, 변경, 교체, 삭제와 예상 영향을 보고했습니다.
 
-`terraform destroy`는 일반 운영 절차에 포함하지 않습니다. 삭제가 필요한 경우 대상, 영향, 복구 방법을 별도로 확인합니다.
+새 plan을 만들었다면 이전 승인은 그대로 재사용하지 않습니다. plan이 달라졌으므로 변경 범위를 다시 확인합니다.
 
 ## 변경 유형별 검증
 
-| 변경 | 최소 확인 |
+| 변경 유형 | Apply 뒤 확인 |
 | --- | --- |
-| ECS task definition | 새 revision의 `secrets`와 `environment`, service deployment |
-| ECS service | desired/running count, PRIMARY deployment, target health |
-| ALB 또는 host rule | listener rule, 대상 hostname의 health endpoint |
-| SSM 주입 | parameter 이름, task definition mapping, 새 deployment |
-| CloudFront와 콘텐츠 bucket | private access policy, OAC, 콘텐츠 URL 응답 |
-| Grafana 전달 | Firehose delivery, 로그 label, metric series |
+| ECS task definition과 service | PRIMARY `COMPLETED`, desired/running 일치, 새 revision의 image와 설정 |
+| ALB, listener와 target group | listener rule, target `healthy`, BE·AI public health |
+| SSM 주입 | parameter 이름·타입·version, task definition mapping, 새 deployment, 실제 사용 경로 |
+| Queue, DLQ와 Scheduler | queue attribute, redrive, Scheduler state, Alarm 상태 |
+| Sentry relay | Lambda 상태, API Gateway 경로, 허용된 test alert와 오류 log |
+| Grafana log 전달 | Firehose delivery, failure backup, Loki label과 dashboard query |
+| WAF와 ALB access log | Web ACL association, Count metric, log object와 Athena query |
+| Shared content | private bucket policy, OAC, CloudFront 응답과 DB 참조 URL |
 
-검증 결과에는 secret 값이 아니라 resource 이름, revision, 상태 코드, 이름과 type·version 같은 비밀이 아닌 정보만 남깁니다.
+검증 출력에는 resource 이름, revision, 상태 코드와 비민감 속성만 남깁니다. secret 값과 message body를 기록하지 않습니다.
+
+## Drift와 예상하지 않은 변경
+
+다음 항목이 보이면 apply하지 않습니다.
+
+- 요청하지 않은 resource replacement 또는 deletion.
+- VPC, subnet, security group, IAM의 예상 밖 변경.
+- 다른 환경이나 state의 resource.
+- Worker 변경이 없는 작업에서 Worker task definition 또는 service 변경.
+- Queue 작업에서 기존 jobs Queue·DLQ 변경.
+- provider 정규화가 반복해서 같은 diff를 만드는 상태.
+
+source, 변수, state drift와 live resource를 차례로 확인합니다. 원인이 확실하지 않으면 plan을 보존하고 변경 범위를 보고합니다.
 
 ## Git 작업 흐름
 
-- branch는 작업 단위를 나타냅니다. `develop`과 `production`은 branch 이름이 아니라 Terraform target과 state key입니다.
-- 커밋은 한 문장으로 설명 가능한 논리 단위로 나눕니다.
-- 커밋 메시지는 `{type}: 설명` 형식을 사용합니다.
-- Terraform 설정, workflow, 개발 환경 변경은 `ci`가 아니라 `chore` 타입을 사용합니다.
-- 변경 뒤에는 `git diff`와 `git status --short`로 의도하지 않은 파일이 없는지 확인합니다.
+1. 작업 시작 전에 issue와 예외 여부를 확인합니다.
+2. 작업 branch에서 필요한 파일만 바꿉니다.
+3. 관련 검증과 `git diff --check`를 실행합니다.
+4. 논리 단위로 커밋합니다.
+5. Pull Request에는 변경 이유, plan 요약, 적용 여부와 실제 검증 결과를 분리해 기록합니다.
+
+배포 후보, saved plan, 적용 완료와 운영 검증 완료를 같은 상태로 표현하지 않습니다.
