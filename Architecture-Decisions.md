@@ -1,59 +1,58 @@
 # Architecture Decisions
 
-이 페이지는 Landit IaC의 아키텍처 수준 결정을 코드 기준으로 요약합니다. 아직 결정되지 않은 항목은 현재 동작처럼 쓰지 않습니다.
+이 페이지는 여러 Terraform root와 운영 절차에 영향을 주는 결정을 기록합니다. 세부 resource 속성은 코드와 각 운영 문서를 기준으로 확인합니다.
 
-## 문서 목적
+## 상태
 
-- 새 작업자가 현재 구조의 이유와 경계를 빠르게 이해합니다.
-- Pull Request의 코드 변경과 장기 아키텍처 결정을 구분합니다.
-- 보류 중인 선택지를 명시해 임의의 인프라 결정을 막습니다.
+| 상태 | 의미 |
+| --- | --- |
+| `Accepted` | 현재 코드와 운영 절차가 따르는 결정 |
+| `Review` | 현재 동작은 유지하지만 조건이 충족되면 다시 결정할 항목 |
+| `Superseded` | 새 결정으로 교체된 항목 |
 
-## 확정된 결정
+## 현재 결정
 
-| 결정 | 현재 기준 | 근거 |
+| 결정 | 상태 | 선택한 방식 | 이유 |
+| --- | --- | --- | --- |
+| Terraform state | Accepted | bootstrap, shared, develop, production을 별도 state로 관리 | 소유권과 변경 범위를 분리하기 위함 |
+| Application platform | Accepted | develop과 production이 `modules/app-platform`을 공유 | 구조는 맞추고 환경별 state와 값을 분리하기 위함 |
+| Runtime secret | Accepted | SSM 값은 Terraform 밖에서 관리하고 task definition은 이름만 참조 | secret이 Terraform state에 남는 범위를 줄이기 위함 |
+| DNS | Accepted | Vercel이 record를 관리하고 Terraform은 ALB와 endpoint를 제공 | 현재 DNS 소유 경계를 유지하기 위함 |
+| 공통 콘텐츠 | Accepted | private S3와 CloudFront OAC를 shared root가 소유 | public S3 없이 환경 공통 이미지를 제공하기 위함 |
+| 애플리케이션 지표 | Accepted | BE·AI가 OTLP로 Grafana Cloud에 직접 전송 | 애플리케이션 route와 runtime 지표를 환경 label로 조회하기 위함 |
+| 애플리케이션 로그 | Accepted | CloudWatch Logs에서 Firehose를 거쳐 Grafana Loki로 전송 | AWS 원본 로그를 유지하면서 통합 검색하기 위함 |
+| production 장애 알림 | Accepted | Grafana와 Sentry를 서로 다른 Discord 경로로 전달 | 지표 기반 장애와 exception issue를 구분하기 위함 |
+| Push Consumer | Accepted | 별도 worker 없이 Backend API service가 Push Queue를 소비 | 현재 처리 책임과 배포 단위를 늘리지 않기 위함 |
+
+## 재검토할 결정
+
+| 항목 | 현재 상태 | 다시 결정할 조건 |
 | --- | --- | --- |
-| Terraform state 분리 | bootstrap, shared, dev, prod root가 별도 state를 사용합니다. | 변경 범위와 blast radius를 분리합니다. |
-| 공통 콘텐츠 소유 | shared root가 공통 콘텐츠 S3와 CloudFront를 소유합니다. | 환경별 root에 같은 CDN 리소스를 중복하지 않습니다. |
-| application platform | develop과 production은 ECS Fargate application platform module을 사용합니다. | API와 worker의 실행·배포 단위를 분리합니다. |
-| runtime 설정 | secret 값은 Terraform 밖의 SSM Parameter Store에서 관리합니다. | secret 값을 Terraform state에 남기지 않습니다. |
-| Terraform 실행 | GitHub Actions는 수동 plan과 environment 승인 뒤 apply를 사용합니다. | 자동 apply를 피하고 검토 가능한 plan을 사용합니다. |
-| DNS 경계 | DNS record는 Vercel이 관리합니다. | Terraform은 Route53 record를 만들지 않습니다. |
-| 콘텐츠 제공 | 공통 콘텐츠는 private S3와 CloudFront OAC를 통해 제공합니다. | S3 public access 없이 읽기 경로를 분리합니다. |
-| 관측성 | application metrics는 OTLP, application logs는 CloudWatch Logs와 Firehose를 통해 Grafana Cloud로 전달합니다. | metrics와 logs의 수집 경로를 분리합니다. |
+| WAF action | production 규칙은 Count | 정상 트래픽과 공유 NAT 영향을 관찰하고 차단 예외와 승인을 정한 뒤 |
+| Sentry relay 실패 보관 | 비동기 재시도 뒤 실패 destination과 DLQ 없음 | 알림 유실 추적과 재처리가 운영 요구가 된 뒤 |
+| Grafana CloudWatch integration | 조직 정책 제약으로 사용하지 않음 | `tag:GetResources` 제약이 해소된 뒤 |
+| Push Scheduler | dev·prod 모두 `DISABLED` | Backend Consumer의 dev E2E와 별도 enable plan 승인이 끝난 뒤 |
+| CloudFront custom domain | 기본 CloudFront domain 사용 | custom domain과 TLS 정책이 제품 요구가 된 뒤 |
 
-## 보류 중인 결정
+Review 상태를 현재 적용 예정인 변경처럼 쓰지 않습니다. 조건이 충족되면 새 ADR에서 대안, 영향과 검증 기준을 비교합니다.
 
-아래 항목은 `docs/architecture-questions.md`에 남아 있으며, 현재 코드만으로 확정할 수 없습니다.
+## ADR 작성 기준
 
-- dev와 prod root를 장기적으로 계속 분리할지와 module 공유 범위.
-- backend, frontend, AI의 장기 서비스 경계와 인증 방식.
-- domain, DNS provider, TLS 종료 위치의 장기 운영 방식.
-- public·private subnet, NAT, security group 기본 정책.
-- secret rotation, 접근 권한, 감사 절차.
-- preview 또는 staging 환경, 비용 상한, backup과 disaster recovery 기준.
+새 ADR 제목은 `ADR-NNN. 제목` 형식을 사용하고 다음 항목을 포함합니다.
 
-## ADR 작성 형식
+| 항목 | 기록할 내용 |
+| --- | --- |
+| 상태 | Accepted, Review 또는 Superseded |
+| 배경 | 현재 문제와 결정이 필요한 범위 |
+| 결정 | 선택한 방식과 책임 경계 |
+| 검토한 대안 | 선택하지 않은 방식과 이유 |
+| 영향 | 운영, 보안, 비용과 복구에 미치는 영향 |
+| 검증 | 결정이 코드와 운영에서 지켜지는지 확인하는 방법 |
+| 다시 검토할 조건 | 결정을 바꿔야 하는 구체적인 신호 |
 
-새 아키텍처 결정은 아래 형식으로 작성합니다.
+## 기록 위치
 
-```markdown
-## ADR-NNN 제목
-
-### 배경
-
-### 결정
-
-### 대안
-
-### 영향
-
-### 검증
-```
-
-`결정`에는 현재 선택한 방식을, `대안`에는 검토했지만 선택하지 않은 방식을 기록합니다. `영향`에는 state, 보안, 비용, 운영 절차에 미치는 변화를 적고, `검증`에는 plan·apply·runtime 확인 기준을 적습니다.
-
-## 변경 기록 위치
-
-- 코드, Terraform, workflow 변경은 Pull Request에 이유와 검증 결과를 남깁니다.
-- 사용자 승인 전후의 실제 AWS 변경은 `context-notes.md`에 근거와 결과를 남깁니다.
-- 새 시스템 경계나 장기 운영 원칙은 이 페이지의 ADR로 연결합니다.
+- 아키텍처 수준 결정은 이 Wiki에서 관리합니다.
+- Terraform resource와 workflow 변경 이유는 Pull Request에 남깁니다.
+- 일회성 실행 결과는 `context-notes.md`에 기록합니다.
+- incident의 사실, 조치, 복구와 후속 작업은 [Incident Response Runbook](Incident-Response-Runbook)의 형식을 사용합니다.
