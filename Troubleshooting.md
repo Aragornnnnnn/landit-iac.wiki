@@ -258,6 +258,51 @@
 - 변경했다면 expected request만 영향을 받고 정상 사용자 경로가 성공합니다.
 - WAF action, ALB association과 Terraform plan이 의도한 상태입니다.
 
+### 외부 취약점 스캐너의 malformed request가 Sentry 500으로 보이는 경우
+
+#### 증상
+
+- 짧은 시간에 `MultipartException`의 `Stream ended unexpectedly` 또는 form URL decoding 예외가 Sentry 신규·회귀로 기록됩니다.
+- 같은 시간대 ALB access log에 WordPress, PHP, 관리자 경로와 원격 실행 취약점 탐색이 대량으로 나타납니다.
+- ALB 404와 460이 증가하지만 BE·AI health와 정상 사용자 경로는 유지됩니다.
+
+#### 판단 기준
+
+- multipart 본문이 종료 boundary 전에 끊기면 Tomcat이 `MultipartException`으로 변환할 수 있습니다.
+- `application/x-www-form-urlencoded` 본문의 `%` escape가 깨지면 URL decoding 예외가 발생할 수 있습니다.
+- ALB 460은 클라이언트가 idle timeout 전에 연결을 닫았다는 뜻이며, 잘린 요청 본문과 함께 나타날 수 있습니다.
+- Sentry event에 요청 URL과 User-Agent가 없으면 event와 ALB 단일 요청을 1대1로 연결할 수 없습니다. 같은 task·시각·스캔 경로·예외 원인이 일치할 때만 외부 스캐너 상관관계를 높게 판단합니다.
+- 이 신호는 Sentry 신규·회귀이지만, 자동으로 BE·AI 내부 장애 또는 사용자 영향으로 선언하지 않습니다.
+
+#### 확인
+
+1. Sentry event의 environment, 예외 체인, 발생 시각과 task identity를 확인합니다.
+2. 같은 시각 ALB log의 404, 460, 5xx, 요청 경로와 User-Agent 분포를 비교합니다.
+3. ECS target health, BE `/actuator/health`, AI `/health`와 실제 사용자 경로를 별도로 확인합니다.
+4. WAF S3 log에서 `COUNT`·`BLOCK`, 관리형 rule label과 terminating rule을 확인합니다. `Authorization`, `Cookie`, `X-Api-Key`, query string의 원문은 조회 결과나 Wiki에 기록하지 않습니다.
+5. Athena `waf_logs`에서 client IP, URI, action, terminating rule이 실제로 파싱되는지 행 수와 함께 검증합니다.
+
+#### 조치
+
+- `ip-rate-limit`은 IP당 5분 2,000회 `Block`을 유지합니다.
+- Amazon IP Reputation List는 outer `override_action { none {} }`로 AWS 관리형 기본 action을 사용합니다. 이는 rule group 비활성화가 아니며, AWS가 Block으로 정의한 서브룰을 차단합니다.
+- Common Rule Set은 전체 `Count`를 유지합니다. XSS body·query와 body size 계열은 정상 대화·학습 입력에 오탐될 수 있으므로, 서브룰별 근거 없이 group 전체를 Block으로 전환하지 않습니다.
+- WAF rule 추가나 ALB timeout 변경으로 잘린 body를 직접 겨냥하지 않습니다. 경로 블랙리스트와 과도한 body 검사는 우회와 오탐 위험이 큽니다.
+- BE는 `MultipartException`과 실제 request parsing 경로를 재현한 뒤, malformed multipart와 malformed form 요청을 400으로 명시 처리합니다. 모든 `IllegalArgumentException`을 일괄 400으로 바꿔 애플리케이션 버그를 숨기지 않습니다.
+
+#### Athena WAF 로그가 조회되지 않는 경우
+
+- `projection.log_time.format`이 `yyyy/MM/dd/HH/mm`이면 `projection.log_time.range` 시작값도 `yyyy/MM/dd/HH/mm` 형식이어야 합니다.
+- 시작값이 `2026/07/25`처럼 일 단위이면 Athena가 파티션 값을 파싱하지 못합니다. `2026/07/25/00/00,NOW`처럼 분 단위로 맞춥니다.
+- 변경은 Glue `waf_logs` table 한 건만 포함하는 Terraform saved plan으로 검토하고 승인 뒤 apply합니다.
+- 수정 뒤 실제 WAF 로그 구간을 조회해 전체 행과 action, client IP, URI, terminating rule의 파싱 행 수가 같은지 확인합니다.
+
+#### 롤백과 복구 확인
+
+- IP Reputation 전환 뒤 정상 API의 403, 로그인·학습·대화 오류, 운영 서버의 AI 호출 오류를 관찰합니다.
+- 정상 요청 차단이 확인되면 `aws-managed-ip-reputation`의 outer override를 `count {}`로 되돌리고, prod plan 검토와 승인 뒤 apply합니다.
+- WAF 변경 뒤에는 public health, 실제 사용자 흐름, WAF S3 log와 post-apply Terraform plan을 함께 확인합니다.
+
 ## Push Queue 적체와 DLQ 발생
 
 ### 증상
