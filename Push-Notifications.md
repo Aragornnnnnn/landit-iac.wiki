@@ -21,16 +21,15 @@ Push 알림 인프라는 환경별 SQS Queue·DLQ, EventBridge Scheduler와 Clou
 flowchart LR
     Scheduler["Daily review Scheduler"] -->|SCHEDULED_NOTIFICATION_BATCH| Queue["Push main Queue"]
     Queue --> Consumer["Backend API Consumer"]
-    Consumer -->|"최신 DB 대상 계산, 500명씩 조회"| Database["Backend DB"]
-    Consumer -->|PUSH_SEND| Queue
+    Consumer -->|"userProfileId 기준 500명씩 조회"| Database["Backend DB"]
+    Consumer -->|"최대 100건씩 직접 발송"| Expo["Expo Push Service"]
     Consumer -->|PUSH_RECEIPT_CHECK, 900초 지연| Queue
-    Consumer --> Expo["Expo Push Service"]
     Queue -->|3회 처리 실패| DLQ["Push DLQ"]
     Queue --> BacklogAlarm["Backlog Alarm"]
     DLQ --> DLQAlarm["DLQ Alarm"]
 ```
 
-Scheduler는 사용자별 대상이나 Push token을 알지 않습니다. Backend가 메시지를 받은 시점의 최신 DB를 기준으로 대상 사용자를 500명씩 Keyset Pagination으로 계산하고, 실제 발송용 `PUSH_SEND` 메시지를 같은 Queue에 발행합니다. 별도 대상 배치 Queue는 없습니다.
+Scheduler는 사용자별 대상이나 Push token을 알지 않습니다. Backend가 SQS에서 소비하는 메시지 유형은 `SCHEDULED_NOTIFICATION_BATCH`와 `PUSH_RECEIPT_CHECK`뿐입니다. 예약 배치를 받으면 `occurredAt`과 `userProfileId` Keyset Pagination을 기준으로 사용자 500명씩 최신 대상을 계산하고, Expo API에 최대 100건씩 직접 발송합니다. `PUSH_SEND` 메시지와 별도 대상 배치 Queue는 사용하지 않습니다.
 
 SQS Standard Queue의 중복 전달과 순서 변경을 전제로 처리합니다. 실제 알림 멱등성은 Backend의 `push_delivery`가 예정 시각의 한국 날짜, 사용자, 기기와 알림 유형을 기준으로 보장합니다.
 
@@ -82,13 +81,13 @@ Scheduler는 `cron(0 20 * * ? *)`을 사용합니다. 20시는 배치 시작 시
 
 활성화 전에 다음 조건을 모두 확인합니다.
 
-1. `SCHEDULED_NOTIFICATION_BATCH` Handler와 visibility 연장이 포함된 Backend를 dev에 배포합니다.
-2. 500명 단위 처리 시간과 발행량을 측정하고 300초 visibility 안에서 연장이 정상 동작하는지 확인합니다.
-3. dev 수동 메시지, 900초 지연 Receipt, 중복 처리와 DLQ 이동 E2E를 완료합니다.
+1. `SCHEDULED_NOTIFICATION_BATCH`, `PUSH_RECEIPT_CHECK` Handler와 visibility 연장이 포함된 Backend를 dev에 배포합니다.
+2. 500명 단위 대상 계산과 Expo 최대 100건 단위 발송 시간을 측정하고 300초 visibility 안에서 연장이 정상 동작하는지 확인합니다.
+3. 두 메시지 유형을 각각 수동 발행하고, 900초 지연 Receipt, 중복 처리와 DLQ 이동 E2E를 완료합니다.
 4. dev Scheduler enable plan의 변경 범위를 별도로 검토하고 승인받은 뒤 예약 실행과 실기기 E2E를 완료합니다.
 5. dev 검증이 끝난 뒤 production Scheduler enable plan을 별도로 검토하고 승인받습니다.
 
-main Queue visibility timeout은 현재 300초로 유지합니다. Consumer는 Handler가 정상 반환한 뒤 메시지를 삭제하고 예외가 발생하면 재전달받습니다. 한 배치의 전체 처리 시간이 300초를 넘을 수 있으므로 Backend가 배치 시작과 각 페이지 처리 전후에 현재 메시지의 visibility를 연장하는 것이 Scheduler 활성화의 선행 조건입니다.
+main Queue visibility timeout은 현재 300초로 유지합니다. Consumer는 Handler가 정상 반환한 뒤 메시지를 삭제하고 예외가 발생하면 재전달받습니다. 전체 배치 시간은 `ceil(대상 사용자 수 / 500) × (페이지 일괄 조회 + 후보 계산 + Expo 최대 100건 단위 발송 시간)`입니다. 한 배치의 전체 처리 시간이 300초를 넘을 수 있으므로 Backend가 배치 시작과 각 페이지 처리 전후에 현재 메시지의 visibility를 연장하는 것이 Scheduler 활성화의 선행 조건입니다.
 
 ## API 환경변수
 
@@ -109,7 +108,7 @@ main Queue visibility timeout은 현재 300초로 유지합니다. Consumer는 H
 
 1. Queue, IAM, API task definition, Scheduler, Alarm과 최종 payload를 Scheduler 비활성 상태로 적용합니다.
 2. ECS API service가 새 task definition으로 안정화됐는지 확인합니다.
-3. 호환 Backend Consumer를 dev에 배포하고 수동·부하·실기기 E2E를 진행합니다.
+3. 호환 Backend Consumer를 dev에 배포하고 두 메시지 유형의 수동·부하·실기기 E2E를 진행합니다.
 4. dev Scheduler 활성화만 담긴 narrow plan을 검토하고 별도 승인 뒤 적용합니다.
 5. dev 예약 실행을 검증한 뒤 production Scheduler 활성화만 담긴 narrow plan을 별도로 검토합니다.
 
