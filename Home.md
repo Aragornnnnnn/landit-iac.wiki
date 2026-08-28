@@ -5,7 +5,8 @@ Landit IaC는 develop·production 애플리케이션 플랫폼, 공통 콘텐츠
 ## 이 저장소가 맡는 일
 
 - Terraform state backend와 환경별 state root를 관리합니다.
-- develop·production의 VPC, ALB, ECS Fargate, ECR, SQS와 application S3를 관리합니다.
+- develop의 단일 EC2 애플리케이션 플랫폼과 production의 VPC, ALB, ECS Fargate, ECR, SQS와 application S3를 관리합니다.
+- Terraform Actions 전용 OIDC 역할과 private saved-plan 저장소를 별도 bootstrap root에서 관리합니다.
 - 공통 콘텐츠를 private S3와 CloudFront OAC로 제공합니다.
 - Sentry, Grafana Cloud, CloudWatch Logs, ALB access log와 WAF Count 경로를 관리합니다.
 - Push Queue·DLQ, EventBridge Scheduler와 상태 확인용 CloudWatch Alarm을 관리합니다.
@@ -16,8 +17,8 @@ Landit IaC는 develop·production 애플리케이션 플랫폼, 공통 콘텐츠
 
 | 구분 | 기준 |
 | --- | --- |
-| 소스 | `origin/main`의 `a2729e1` |
-| 검증 날짜 | `2026-07-25` |
+| 소스 | `origin/main`의 `56ec36a` |
+| 검증 날짜 | `2026-08-28` |
 | AWS region | `ap-northeast-2` |
 | Terraform workflow | 수동 `workflow_dispatch` |
 | 일반 workflow target | `shared`, `develop`, `production` |
@@ -33,7 +34,7 @@ Landit IaC는 develop·production 애플리케이션 플랫폼, 공통 콘텐츠
 | `environments/dev` | develop 애플리케이션 플랫폼 | `dev/landit-iac/terraform.tfstate` |
 | `environments/prod` | production 애플리케이션 플랫폼과 장애 알림 중계 | `prod/landit-iac/terraform.tfstate` |
 
-develop과 production은 `modules/app-platform`을 함께 사용하지만 state와 AWS 리소스는 분리합니다. production에는 ALB access log, WAF Count와 Sentry Discord relay가 추가됩니다.
+develop과 production은 `modules/app-platform`을 함께 사용하지만 state와 AWS 리소스는 분리합니다. develop 애플리케이션은 단일 EC2에서 실행하고 production은 ECS Fargate를 사용합니다. production에는 ALB access log, WAF Count와 Sentry Discord relay가 추가됩니다.
 
 ## 처음 합류했다면
 
