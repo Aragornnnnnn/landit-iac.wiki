@@ -10,8 +10,9 @@ Landit은 Sentry에서 exception issue를 확인하고 Grafana Cloud에서 애�
 | Grafana `MONITORING` | runtime metric과 Loki log 수집 여부 | 서비스 장애와 telemetry 경로를 분리 |
 | Sentry 신규·회귀 issue | Sentry event, stack trace, environment와 release | 같은 시각 Grafana, CloudWatch와 배포 SHA |
 | Discord 알림이 오지 않음 | 원본 Sentry·Grafana rule 상태 | notification route, relay 또는 contact point |
-| 4xx 분포와 WAF Count 조사 | production ALB access log와 WAF metric | Athena 결과와 sampled request |
+| 4xx 분포와 WAF 차단 조사 | production ALB access log와 WAF metric | Athena WAF log의 action·terminating rule |
 | Queue 적체와 DLQ | AWS SQS·CloudWatch attribute | [Push Notifications](Push-Notifications) 또는 jobs Queue 담당 |
+| 이메일 접수 뒤 미수신 | SES identity·suppression·configuration set 지표 | BE 발송 이력과 실제 수신 결과 |
 
 장애 대응을 시작했다면 [Incident Response Runbook](Incident-Response-Runbook)에 발생 시각, 환경, 서비스, 사용자 영향과 원본 링크부터 기록합니다.
 
@@ -101,15 +102,28 @@ production ALB access log는 private S3 bucket의 `alb/`에 저장하고 30일 �
 
 ALB URL에는 query string이 포함될 수 있습니다. 분석 결과를 metric label이나 공용 문서로 복사하지 않습니다. access log의 client IP와 user agent는 요청 근거이며 실제 사람이나 bot 신원을 확정하는 증거가 아닙니다.
 
-## WAF Count
+## WAF 규칙과 로그
 
 Production ALB에는 기본 허용 REGIONAL Web ACL이 연결돼 있습니다.
 
-- AWS Managed Rules Common Rule Set.
-- AWS Managed Rules Amazon IP Reputation List.
-- 동일 IP가 5분 동안 2,000회를 넘는 rate rule.
+| 규칙 | origin/main의 action |
+| --- | --- |
+| `aws-managed-common` | Common Rule Set 결과를 Count로 override |
+| `aws-managed-ip-reputation` | `override_action=none`, 관리형 그룹의 원래 action 유지 |
+| `common-label-block` | `RestrictedExtensions_URIPath`, `BadBots_Header`, `GenericLFI_URIPath` label을 Block |
+| `ip-rate-limit` | 동일 IP 300초 구간, 기본 한도 2,000회 초과 시 Block |
 
-세 규칙은 모두 Count입니다. 일치 요청을 기록하지만 차단하지 않습니다. `Block` 전환은 access log, WAF metric, sampled request와 공유 NAT 영향을 확인하고 신뢰 IP 예외와 별도 승인을 정한 뒤 진행합니다.
+리소스 이름의 `alb-count`와 변수명 `waf_count_enabled`는 모든 규칙이 Count라는 의미가 아닙니다. 이 표는 코드 구성입니다. 현재 AWS action과 트래픽 차단 결과는 Web ACL과 같은 시각의 WAF log에서 따로 확인합니다.
+
+WAF log는 전용 private S3에 저장하고 COUNT·BLOCK만 KEEP, 나머지는 DROP합니다. Authorization·Cookie·X-Api-Key와 query string을 redaction하며 Glue·Athena로 action과 terminating rule을 조사합니다. redaction은 sampled request 전체의 비식별화를 보장하는 설명이 아니므로 원문을 공용 기록에 복사하지 않습니다.
+
+규칙·한도를 바꿀 때는 ALB access log, WAF metric과 공유 NAT 영향을 비교하고 요청 범위와 승인을 확인합니다. [Terraform 규칙과 logging 설정](https://github.com/Aragornnnnnn/landit-iac/blob/6e85e5f70b61919fb89fc777c10699eb9549a9a5/modules/app-platform/main.tf)을 기준으로 합니다.
+
+## SES 전달 지표
+
+환경별 transactional configuration set은 `AWS/SES`의 `Environment` dimension으로 SEND·DELIVERY·BOUNCE·COMPLAINT·REJECT·DELIVERY_DELAY를 기록하고 BOUNCE·COMPLAINT suppression을 사용합니다. 이 구성에는 개별 이벤트 소비자나 경보 수신처가 없습니다.
+
+BE의 `ACCEPTED`, SES 접수, DELIVERY 집계와 실제 메일함 수신은 서로 다른 증거입니다. 체험 알림의 BE 배포·DB 채널·대상 상품과 sandbox 설정도 함께 확인합니다. [SES와 체험 종료 알림](Push-Notifications#ses와-체험-종료-알림)의 기준을 따릅니다.
 
 ## 인증과 비밀정보
 

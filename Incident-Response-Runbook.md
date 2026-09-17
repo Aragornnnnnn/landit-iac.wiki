@@ -164,12 +164,14 @@ AWS_PROFILE=landit AWS_REGION=ap-northeast-2 \
 | Terraform apply·destroy | saved plan, 추가·변경·삭제, 영향과 복구 방법 |
 | ECS 재배포·scale·task 교체 | cluster, service, revision, 사용자 영향과 되돌릴 revision |
 | SSM·secret 변경 | parameter 이름, 소비 task, 재배포와 rotation 순서 |
-| WAF `Block` 전환 | 대상 rule, 오탐·공유 NAT, 신뢰 IP 예외와 rollback |
+| WAF action·한도 변경 | 대상 rule, 오탐·공유 NAT, 신뢰 IP 예외와 rollback |
 | Grafana·Sentry rule 또는 route 변경 | 정확한 rule, 수신 채널, 알림 누락·중복 영향 |
 | Queue·DLQ 이동·삭제·재처리 | Queue, message 범위, 멱등성, 중복 발송과 복구 |
 | S3 object·log·state·운영 데이터 삭제 | 정확한 bucket·key, 보존 요구와 복구 가능 여부 |
 
 가능한 조치 중 영향이 가장 작고 되돌릴 수 있는 방법을 선택합니다. 원인을 확인하지 않은 반복 재배포, timeout 증가와 대규모 설정 변경은 피합니다.
+
+운영 IaC plan은 현재 API·AI image digest를 캡처하고 apply 직전 같은 deployment인지 다시 확인합니다. 코드 롤백은 보존된 task revision과 ECR digest, 저장 데이터·BE/AI 인증 호환성을 확인한 뒤 진행합니다. 이미지 롤백만으로 SSM 값과 DB 채널 설정이 복구되지는 않습니다. [배포 중 이미지와 학습 보존](Terraform-Operations#배포-중-이미지와-학습-보존)을 따릅니다.
 
 ## 7. 복구 확인
 
@@ -181,6 +183,8 @@ AWS_PROFILE=landit AWS_REGION=ap-northeast-2 \
 - 같은 오류의 신규 발생, 5xx와 latency가 관찰 구간에서 정상으로 돌아왔습니다.
 - Sentry와 Grafana에 대응 뒤 새 이상 신호가 없습니다.
 - Push 장애라면 backlog가 감소하고 DLQ 추가 증가와 중복 발송이 없습니다.
+- Scheduler 실패라면 기존 DLQ의 Consumer 실패와 구분하고 예약·캠페인 상태를 확인합니다. 이메일은 SES 접수와 실제 수신을 분리해 검증합니다.
+- 배포 중 학습 장애라면 동일 학습의 진행·피드백 저장·재요청 복구를 확인합니다. health만으로 종료하지 않습니다.
 - IaC 변경이 있었다면 후속 plan에 의도하지 않은 drift가 없습니다.
 - 임시 rule, credential, 우회 설정과 test data를 정리했습니다.
 

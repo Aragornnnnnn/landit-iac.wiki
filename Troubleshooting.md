@@ -9,15 +9,18 @@
 | Grafana 5xx 또는 telemetry missing | 원본 Grafana rule, health와 Overview | [Production 5xx와 telemetry missing](#production-5xx와-telemetry-missing) |
 | Sentry 신규·회귀·급증 | Sentry event와 같은 시각의 BE·AI log | [Sentry 신규·회귀·급증 알림](#sentry-신규회귀급증-알림) |
 | ECS 배포 정체 또는 task 반복 종료 | PRIMARY deployment, stopped reason | [ECS deployment 정체와 task 반복 종료](#ecs-deployment-정체와-task-반복-종료) |
+| 개발 배포·환경변수 갱신 실패 | SSM 배포 문서, Compose, 실행 digest | [개발 EC2 배포 실패](#개발-ec2-배포-실패) |
 | ALB target unhealthy | target health, health path와 startup log | [ALB target unhealthy](#alb-target-unhealthy) |
 | SSM 변경 미반영 | parameter version, task definition mapping | [SSM 변경이 Container에 반영되지 않음](#ssm-변경이-container에-반영되지-않음) |
 | Grafana metric 또는 log 없음 | app export, CloudWatch, Firehose와 Loki | [Grafana metric과 log 수집 공백](#grafana-metric과-log-수집-공백) |
 | Discord 장애 알림 미수신 | 원본 rule 상태와 전달 경로 | [Discord 장애 알림 미수신](#discord-장애-알림-미수신) |
-| 비정상 4xx 또는 WAF Count 증가 | ALB access log와 WAF metric | [WAF Count와 ALB access log 조사](#waf-count와-alb-access-log-조사) |
+| 비정상 4xx 또는 WAF 차단 증가 | ALB access log와 WAF metric | [WAF와 ALB access log 조사](#waf-count와-alb-access-log-조사) |
 | Push Queue 적체 또는 DLQ 발생 | Queue attribute, Consumer와 Alarm | [Push Queue 적체와 DLQ 발생](#push-queue-적체와-dlq-발생) |
+| 체험 종료 이메일 미발송·미수신 | 실행 BE·DB 채널·상품 설정·SES | [체험 종료 이메일 미발송과 미수신](#체험-종료-이메일-미발송과-미수신) |
 | Terraform plan 예상 밖 변경 | source, state, 변수와 provider | [Terraform plan에 예상하지 않은 변경이 있음](#terraform-plan에-예상하지-않은-변경이-있음) |
 | backend initialization 또는 OIDC 오류 | 선택한 root, profile과 GitHub Environment | [Terraform backend와 OIDC 오류](#terraform-backend와-oidc-오류) |
 | CloudFront 이미지 미반영 | object key, URL, DB 참조와 cache | [CloudFront 콘텐츠 미반영](#cloudfront-콘텐츠-미반영) |
+| 관리자 이미지 업로드 CORS 오류 | S3 PUT CORS, origin과 서명 header | [관리자 이미지 업로드 실패](#관리자-이미지-업로드-실패) |
 
 ## Production 5xx와 telemetry missing
 
@@ -110,6 +113,24 @@
 - 새 task가 안정화되고 이전 deployment가 정리됩니다.
 - public health와 실제 사용자 경로가 성공합니다.
 
+## 개발 EC2 배포 실패
+
+### 증상
+
+- 개발 API·AI 배포가 실패하거나 새 설정이 container에 반영되지 않습니다.
+- AI container가 종료되거나 Docker 저장 공간이 부족합니다.
+
+### 확인
+
+1. 실행한 SSM 배포 문서의 버전·실패 단계와 필요한 SSM parameter 이름·타입을 확인합니다.
+2. 실제 Compose image digest, API 768MiB·AI 1,024MiB 메모리 제한, 종료 원인과 CloudWatch log를 확인합니다.
+3. EC2 디스크 사용량, 이전 이미지 기록과 cleanup timer를 확인합니다.
+4. Caddy 외부 health와 API·AI loopback health를 구분합니다. BE의 AI 주소는 `http://ai:8000`입니다.
+
+### 조치와 복구 확인
+
+필수 parameter가 없으면 먼저 설정을 준비하고 최신 SSM 배포 문서로 서비스를 배포합니다. 임의의 `docker system prune`이나 volume 삭제를 하지 않습니다. 이미지 복구는 기록된 이전 digest를 사용하며, 설정 변경은 별도 복구합니다. 새 digest·env 반영·내외부 health와 실제 학습 요청까지 확인합니다. [정상 배포 절차](Terraform-Operations#배포-중-이미지와-학습-보존)를 따릅니다.
+
 ## ALB target unhealthy
 
 ### 증상
@@ -150,14 +171,14 @@
 
 1. `/landit/develop` 또는 `/landit/prod`의 parameter name, type과 version을 확인합니다.
 2. `docs/ssm-parameters.md` registry와 이름이 일치하는지 확인합니다.
-3. task definition의 해당 container `secrets` mapping을 확인합니다.
-4. 변경 뒤 새 task definition과 ECS deployment가 만들어졌는지 확인합니다.
+3. 개발은 SSM 배포 문서와 runtime-env template, 운영은 실행 task definition의 `secrets` mapping을 확인합니다.
+4. 개발은 갱신된 문서로 Compose container가 교체됐는지, 운영은 새 ECS deployment가 만들어졌는지 확인합니다.
 5. CORS, AI 연결, Sentry 또는 해당 기능의 실제 사용 경로를 확인합니다.
 
 ### 조치
 
-- parameter만 있고 mapping이 없으면 Terraform task definition에 이름을 추가합니다.
-- 값만 바꾼 경우 새 task가 시작되도록 plan과 deployment 절차를 준비합니다.
+- parameter만 있고 mapping이 없으면 해당 환경의 runtime template 또는 task definition에 이름을 연결합니다.
+- 기존 값만 바꾼 경우도 container 재배포가 필요합니다. mapping 변경이 없으면 값 변경 자체에 Terraform apply가 필요한 것은 아닙니다.
 - develop과 production path가 뒤바뀌지 않았는지 확인합니다.
 - actual value를 출력하거나 Wiki와 issue에 붙이지 않습니다.
 - SSM 변경과 ECS 재배포는 정확한 대상과 영향 보고 뒤 승인받습니다.
@@ -165,8 +186,8 @@
 ### 복구 확인
 
 - parameter name, type과 version이 예상과 같습니다.
-- running task definition에 같은 이름이 연결돼 있습니다.
-- PRIMARY deployment가 새 revision으로 완료됩니다.
+- 개발 실행 env 또는 운영 실행 task definition에 같은 이름이 연결돼 있습니다.
+- 개발 container 교체 또는 운영 PRIMARY deployment가 완료되고 기대한 image digest가 유지됩니다.
 - 실제 endpoint 또는 smoke test에서 설정이 반영됩니다.
 
 ## Grafana metric과 log 수집 공백
@@ -238,10 +259,10 @@
 
 ### 확인
 
-1. WAF Web ACL이 production ALB에 연결돼 있고 rule action이 Count인지 확인합니다.
-2. Common, IP reputation과 rate rule 중 어느 metric이 증가했는지 확인합니다.
+1. WAF Web ACL association과 각 rule의 실제 action을 확인합니다. Common Count 외에 label·rate Block과 IP reputation 그룹 action이 있습니다.
+2. Common, IP reputation, common-label-block과 rate rule 중 어느 metric이 증가했는지 확인합니다.
 3. sampled request와 같은 시간대 ALB access log를 비교합니다.
-4. Athena named query로 KST 시각, path, status, client IP와 user agent 분포를 봅니다.
+4. Athena에서 ALB status와 WAF action·terminating rule을 대조합니다. COUNT는 차단 결과가 아니며 BLOCK은 어느 rule이 종료했는지 확인합니다.
 5. 정상 사용자, 회사·학교·통신사 공유 NAT 가능성을 확인합니다.
 
 ### 조치
@@ -249,7 +270,7 @@
 - Count 증가는 차단 결과가 아니므로 사용자 영향과 실제 response status를 따로 확인합니다.
 - client IP, user agent나 metric label만으로 bot 또는 특정 caller라고 단정하지 않습니다.
 - query string과 사용자 정보가 포함된 결과를 공용 문서로 복사하지 않습니다.
-- `Block` 전환은 예외 범위, 오탐 영향, rollback과 별도 승인이 있어야 합니다.
+- action·한도 변경은 예외 범위, 오탐 영향, rollback과 별도 승인이 있어야 합니다.
 
 ### 복구 확인
 
@@ -320,12 +341,14 @@
 5. 처리 시간이 300초 visibility timeout을 넘는지 확인합니다.
 6. message body, Push token과 사용자 식별자는 조회하지 않습니다.
 
+일회성 예약 전달 실패에는 Scheduler 오류 속성 `SCHEDULE_ARN`, `ERROR_CODE`가 있을 수 있습니다. 같은 DLQ의 Consumer 실패와 분리하고 예약 Target의 DLQ ARN·SendMessage 권한·캠페인 상태를 확인합니다. [단건 복구 기준](Push-Notifications#관리자-일회성-예약과-혼합-dlq)을 따릅니다.
+
 ### 조치
 
 - Consumer 장애를 먼저 복구하고 backlog가 자연스럽게 감소하는지 확인합니다.
 - 중복 전달과 순서 변경을 전제로 멱등 처리가 작동하는지 확인합니다.
 - Scheduler가 원치 않게 활성화됐다면 대상과 영향 확인 뒤 비활성화 변경을 승인받습니다.
-- Queue purge, DLQ redrive, 삭제와 재처리는 범위, 중복 발송과 복구 방법을 보고하고 승인받습니다.
+- Queue purge, 삭제와 재처리는 범위, 중복 발송과 복구 방법을 보고하고 승인받습니다. Scheduler 실패가 섞인 DLQ는 일괄 redrive하지 않습니다.
 
 ### 복구 확인
 
@@ -333,6 +356,24 @@
 - DLQ가 추가로 증가하지 않습니다.
 - Consumer log에 반복 실패가 없습니다.
 - 테스트 대상의 Push가 한 번만 발송되고 receipt check가 의도대로 처리됩니다.
+
+## 체험 종료 이메일 미발송과 미수신
+
+### 증상
+
+- SES·IAM 적용 뒤에도 알림이 예약·발송되지 않습니다.
+- BE에 ACCEPTED 이력이 있지만 메일함에서 확인되지 않습니다.
+
+### 확인
+
+1. 새 알림 BE 코드와 마이그레이션이 배포됐는지 확인합니다. 인프라 적용과 분리해 image SHA를 대조합니다.
+2. DB 채널 ON/OFF, 실제 체험 상태·만료 시각, 연간 상품 ID와 sandbox 제외 설정을 확인합니다.
+3. 실행 API의 SES 발신 주소·configuration set·상품 SSM 연결과 `notification-job-*` 예약 권한을 확인합니다.
+4. SES identity·DKIM·production access, suppression과 전달 지표를 확인합니다. 수신 주소·사용자 원문은 공용 기록에 남기지 않습니다.
+
+### 조치와 복구 확인
+
+기존 알림을 중복 생성하지 말고 실패 단계의 설정·권한·코드를 수정합니다. SES 접수, 전달 지표와 실제 수신을 각각 확인합니다. [SES 운영 계약](Push-Notifications#ses와-체험-종료-알림)을 따르며 실제 메일 발송은 승인된 테스트 대상으로 제한합니다.
 
 ## Terraform plan에 예상하지 않은 변경이 있음
 
@@ -348,10 +389,12 @@
 3. variable, provider version과 state drift를 확인합니다.
 4. 전체 plan에서 resource 주소, action과 변경 속성을 읽습니다.
 5. live AWS 정규화가 source와 다른지 read-only API로 비교합니다.
+6. production은 실행 이미지 캡처 입력이 있는지, plan 후 deployment·revision·digest가 바뀌었는지 확인합니다.
 
 ### 조치
 
 - 예상하지 않은 plan은 apply하지 않습니다.
+- 이미지 보존 검사가 실패하면 현재 배포가 끝난 뒤 새 digest를 캡처하고 plan부터 다시 검토합니다. 검사를 우회하지 않습니다.
 - source 오류, state drift, provider 정규화와 live 수동 변경 중 원인을 구분합니다.
 - `-target`으로 다른 변경을 숨기지 않습니다.
 - state 수정, import, resource 교체와 삭제는 별도 계획과 승인을 거칩니다.
@@ -396,7 +439,21 @@ OIDC 오류는 role ARN 존재, trust subject, repository·environment와 branch
 - 선택한 root의 init과 validate가 성공합니다.
 - STS identity가 예상한 Landit 계정입니다.
 - plan job이 OIDC role을 assume하고 saved plan을 만듭니다.
-- apply는 target environment 승인 뒤 같은 plan artifact로만 실행됩니다.
+- apply는 target environment 승인 뒤 private S3에서 받은 동일 saved plan의 SHA-256을 검증하고 실행합니다.
+
+## 관리자 이미지 업로드 실패
+
+### 증상
+
+- 관리자 브라우저에서 OPTIONS가 거부되거나 presigned PUT이 실패합니다.
+
+### 확인
+
+S3 업로드 CORS의 origin·PUT·header 허용과 presigned URL의 Content-Type·Cache-Control·If-None-Match·만료를 확인합니다. `https://admin.landit.im`은 현재 source 기본 허용 목록에 있습니다. CloudFront GET CORS를 바꿔도 S3 PUT 정책은 바뀌지 않습니다.
+
+### 조치와 복구 확인
+
+실제 적용된 S3 CORS와 API의 `content/inbox/*` 권한을 확인하고 필요한 변경만 plan·승인 후 반영합니다. OPTIONS 성공, 실제 PUT, CloudFront 응답과 관리자 화면을 각각 확인합니다. [조회·업로드 정책](Content-Delivery#브라우저-cors와-관리자-업로드)을 따릅니다.
 
 ## CloudFront 콘텐츠 미반영
 

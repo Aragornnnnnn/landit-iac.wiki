@@ -15,7 +15,7 @@
 - [Terraform Operations](Terraform-Operations)
 - [Secrets and Configuration](Secrets-and-Configuration)
 - [Observability and Alerting](Observability)
-- [Push Notifications](Push-Notifications)
+- [Push and Email Notifications](Push-Notifications)
 - [Content Delivery](Content-Delivery)
 
 ### 장애 대응하기

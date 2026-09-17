@@ -7,6 +7,7 @@
 - Git.
 - Terraform CLI.
 - AWS CLI.
+- Python 3. 운영 plan의 실행 이미지 캡처에 사용합니다.
 - `landit` AWS profile을 사용할 수 있는 권한.
 
 버전과 설치 상태를 확인합니다.
@@ -34,6 +35,8 @@ git log -1 --oneline
 - `docs/ssm-parameters.md`의 runtime parameter registry.
 - `docs/observability.md`의 관측성과 장애 알림 계약.
 - `docs/push-notifications.md`의 Push 인프라 운영 순서.
+- `docs/deployment-safety.md`의 이미지 고정, 종료 유예와 롤백 절차.
+- `docs/tasks/LAN-505/plan.md`의 SES·체험 알림 구성과 날짜별 적용 기록.
 
 ## AWS 인증 확인
 
@@ -56,6 +59,7 @@ AWS_PROFILE=landit AWS_REGION=ap-northeast-2 \
 | `environments/prod` | production 애플리케이션 플랫폼과 장애 알림 중계 변경 |
 | `environments/shared` | 공통 콘텐츠 S3와 CloudFront 변경 |
 | `bootstrap/state-backend` | state bucket 자체를 관리하는 별도 관리자 작업 |
+| `bootstrap/terraform-actions` | OIDC·saved plan과 코드 배포 역할 권한 관리자 작업 |
 
 일반 애플리케이션 변경에 `bootstrap/state-backend`를 사용하지 않습니다. develop과 production을 한 plan에 섞지 않습니다.
 
@@ -90,12 +94,14 @@ terraform -chdir=environments/dev validate
 AWS_PROFILE=landit terraform -chdir=environments/dev plan
 ```
 
-production과 shared도 같은 방식으로 root만 바꿉니다.
+production은 실행 이미지 digest를 먼저 캡처해 plan 입력으로 전달합니다. shared는 일반 root 절차를 따릅니다.
 
 ```bash
 AWS_PROFILE=landit terraform -chdir=environments/prod init -reconfigure
 terraform -chdir=environments/prod validate
-AWS_PROFILE=landit terraform -chdir=environments/prod plan
+AWS_PROFILE=landit AWS_REGION=ap-northeast-2 python3 scripts/capture-prod-images.py --output /tmp/landit-release.tfvars.json
+AWS_PROFILE=landit terraform -chdir=environments/prod plan \
+  -var-file=/tmp/landit-release.tfvars.json -out=/tmp/landit-production.tfplan
 
 AWS_PROFILE=landit terraform -chdir=environments/shared init -reconfigure
 terraform -chdir=environments/shared validate
@@ -103,6 +109,8 @@ AWS_PROFILE=landit terraform -chdir=environments/shared plan
 ```
 
 plan에는 요청한 변경과 직접 연결된 resource만 있어야 합니다. 예상하지 않은 replacement, deletion, IAM 또는 network 변경이 있으면 중단하고 [Troubleshooting](Troubleshooting)을 확인합니다.
+
+운영 AI 인증·sandbox 변수는 승인된 현재 설정에 맞춰 전달합니다. 이미지 캡처 파일은 0600 권한으로 생성되며 커밋하지 않습니다. [Terraform Operations](Terraform-Operations)의 입력과 apply 직전 검사도 확인합니다.
 
 ## 변경 전 확인
 
