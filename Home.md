@@ -28,6 +28,8 @@ Landit IaC는 develop·production 애플리케이션 플랫폼, 공통 콘텐츠
 
 ## 환경과 관리 경계
 
+2026-09-28에는 [Push Notifications](Push-Notifications)의 Backend 중복 방지 설명만 최신 BE 기준으로 보강했습니다. 상세 정책은 [BE 푸시 발송 정책](https://github.com/Aragornnnnnn/landit-be/wiki/Push-Delivery-Policy)이 관리하며, 나머지 인프라 문서는 위 기준을 유지합니다.
+
 | Root | 역할 | State key |
 | --- | --- | --- |
 | `bootstrap/state-backend` | Terraform state bucket 관리자 작업 | `bootstrap/state-backend/terraform.tfstate` |

@@ -34,7 +34,9 @@ flowchart LR
 
 Scheduler는 사용자별 대상이나 Push token을 알지 않습니다. 일일 알림의 운영 계약은 `SCHEDULED_NOTIFICATION_BATCH`와 `PUSH_RECEIPT_CHECK`이며 관리자 예약에는 `ADMIN_PUSH_CAMPAIGN`을 사용합니다. 일일 예약 배치를 받으면 `occurredAt`과 `userProfileId` Keyset Pagination을 기준으로 사용자 500명씩 최신 대상을 계산하고, Expo API에 최대 100건씩 직접 발송합니다. `PUSH_SEND` 메시지와 별도 대상 배치 Queue는 사용하지 않습니다.
 
-SQS Standard Queue의 중복 전달과 순서 변경을 전제로 처리합니다. 실제 알림 멱등성은 Backend의 `push_delivery`가 예정 시각의 한국 날짜, 사용자, 기기와 알림 유형을 기준으로 보장합니다.
+SQS Standard Queue의 중복 전달과 순서 변경을 전제로 처리합니다. 정기 알림의 Backend 이벤트 키는 `scheduled:{예정 시각의 KST 날짜}:{userProfileId}`, 발송 이력 키는 `push:{eventId}:{userPushTokenId}`입니다. **알림 유형과 Scheduler 실행 시도 ID는 이 키에 포함되지 않습니다.** 일반 알림과 관리자 공지의 재시도 정책은 다르며 외부 서비스까지 exactly-once 발송을 보장하지 않습니다. 상태·선점·재시도·Receipt 복구는 [BE 푸시 발송 정책](https://github.com/Aragornnnnnn/landit-be/wiki/Push-Delivery-Policy)을 따릅니다.
+
+이 단락은 2026-09-28에 [BE `cfb15ec`](https://github.com/Aragornnnnnn/landit-be/tree/cfb15ec066277ed0baa255395c02c6c0500e99d7) 기준으로 갱신했습니다. 나머지 인프라 설명은 [Home](Home)의 기존 기준을 유지하며, 이번에 AWS 설정이나 운영 발송을 재검증한 것은 아닙니다.
 
 ## Queue와 DLQ
 
